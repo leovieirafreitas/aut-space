@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="glow" cx="50%" cy="38%" r="62%">
+      <stop offset="0" stop-color="#2a2a30"/>
+      <stop offset="0.55" stop-color="#0b0b0d"/>
+      <stop offset="1" stop-color="#000"/>
+    </radialGradient>
+    <linearGradient id="ig" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#f9ce34"/>
+      <stop offset="0.5" stop-color="#ee2a7b"/>
+      <stop offset="1" stop-color="#6228d7"/>
+    </linearGradient>
+    <linearGradient id="stroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#a3a5ad"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#glow)"/>
+  <!-- cubo do Aut Space -->
+  <g fill="none" stroke="url(#stroke)" stroke-width="30" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M512 196 782 347v302L512 800 242 649V347z"/>
+    <path d="M512 498 782 347M512 498 242 347M512 498v302"/>
+  </g>
+  <!-- ponto com o degradê do Instagram -->
+  <circle cx="512" cy="498" r="40" fill="url(#ig)"/>
+</svg>
