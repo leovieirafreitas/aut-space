@@ -100,10 +100,22 @@ Abra `https://localhost:3000` e clique em **Entrar com Instagram**. O `dev:https
 
 ### 5. Produção (Vercel)
 
-1. Suba o repositório para o GitHub e importe na Vercel.
-2. Cadastre as mesmas variáveis do `.env.local`, com `APP_URL` igual ao domínio de produção.
-3. Adicione a URL de retorno de produção na configuração de login da Meta (passo 1.4).
-4. O `vercel.json` já agenda `/api/cron/sync-accounts` todo dia às 9h UTC. A Vercel envia o `CRON_SECRET` sozinha.
+**No ar em [aut-space.vercel.app](https://aut-space.vercel.app).** O projeto `aut-space` fica no time "Leonardo Freitas' projects" e está ligado a este repositório: cada push na `main` publica sozinho.
+
+As variáveis de produção já estão na Vercel, com os segredos marcados como sensíveis. `ALLOWED_IG_USERNAMES` ainda falta.
+
+URLs para o painel da Meta:
+
+| Campo na Meta | URL |
+| --- | --- |
+| URL de redirecionamento (configuração do login) | `https://aut-space.vercel.app/api/auth/instagram/callback` |
+| Domínios do aplicativo | `aut-space.vercel.app` |
+| URL da Política de Privacidade | `https://aut-space.vercel.app/privacidade` |
+| URL dos Termos de Serviço | `https://aut-space.vercel.app/termos` |
+| Exclusão de dados (URL de instruções) | `https://aut-space.vercel.app/exclusao-de-dados` |
+| Ícone do app | [`public/brand/aut-space-icon-1024.png`](public/brand/aut-space-icon-1024.png) |
+
+O `vercel.json` agenda `/api/cron/sync-accounts` todo dia às 9h UTC. A Vercel envia o `CRON_SECRET` sozinha.
 
 Para testar a conferência manualmente:
 
