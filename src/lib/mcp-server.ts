@@ -15,6 +15,7 @@ import {
 } from "./automations";
 import { readFlowForm } from "./flow-input";
 import { TEMPLATES } from "./templates";
+import { cancelScheduledPost, createScheduledPost, listScheduledPosts, type PostKind } from "./agenda";
 import { getStoredDashboard, loadDashboard } from "./insights";
 
 /*
@@ -282,12 +283,121 @@ export const mcpHandler = createMcpHandler(
       },
     );
 
+    const KINDS: Record<string, PostKind> = { foto: "IMAGE", carrossel: "CAROUSEL", reel: "REELS", story: "STORIES" };
+    const KIND_LABEL: Record<PostKind, string> = { IMAGE: "foto", CAROUSEL: "carrossel", REELS: "reel", STORIES: "story" };
+    /** Data sem fuso (ex.: "2026-12-01T18:00") é lida no horário de Brasília. */
+    const parseWhen = (raw: string) => new Date(/([zZ]|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}-03:00`);
+
+    server.registerTool(
+      "agendar_post",
+      {
+        title: "Agendar ou publicar post",
+        description:
+          "Agenda (ou publica na hora) uma foto, carrossel, Reel ou story no Instagram. " +
+          "As mídias precisam estar em endereços https públicos: imagem em JPEG, vídeo em MP4. " +
+          "Foto = 1 imagem; reel = 1 vídeo; story = 1 imagem ou vídeo; carrossel = 2 a 10 itens. " +
+          "`quando` é a data e hora (ex.: 2026-12-01T18:00, horário de Brasília); sem `quando`, publica agora. " +
+          "Opcional: `fluxo` liga uma automação de comentário → direct no post assim que ele for publicado. " +
+          "Confirme com o usuário a legenda, a mídia e o horário antes de chamar.",
+        inputSchema: z.object({
+          tipo: z.enum(["foto", "carrossel", "reel", "story"]),
+          midias: z.array(z.object({ url: z.string().url(), tipo: z.enum(["imagem", "video"]) })).min(1).max(10),
+          legenda: z.string().max(2200).optional(),
+          quando: z.string().optional(),
+          fluxo: z
+            .object({
+              modelo: z.enum(["link", "nudge", "follow_gate", "gift_followers", "custom"]),
+              palavras: z.array(z.string()).min(1).max(20),
+              mensagem: z.string().min(1).max(1000),
+              link: z.string().url().optional(),
+              resposta_publica: z.string().max(300).optional(),
+              mensagem_portao: z.string().max(1000).optional(),
+              lembrete: z.string().max(1000).optional(),
+            })
+            .optional(),
+        }),
+      },
+      async (input) => {
+        const account = await firstAccount();
+        if (!account) return fail("Nenhuma conta do Instagram conectada.");
+        try {
+          const created = await createScheduledPost({
+            accountId: account.id,
+            kind: KINDS[input.tipo],
+            caption: input.legenda ?? null,
+            media: input.midias.map((m) => ({ url: m.url, type: m.tipo === "video" ? "video" : "image" })),
+            scheduledAt: input.quando ? parseWhen(input.quando) : null,
+            trigger: input.fluxo
+              ? {
+                  template: input.fluxo.modelo,
+                  keywords: input.fluxo.palavras,
+                  dmText: input.fluxo.mensagem,
+                  linkUrl: input.fluxo.link ?? null,
+                  publicReplyText: input.fluxo.resposta_publica ?? null,
+                  gateText: input.fluxo.mensagem_portao ?? null,
+                  nudgeText: input.fluxo.lembrete ?? null,
+                }
+              : null,
+          });
+          return json({
+            id: created.id,
+            conta: account.username,
+            situacao: input.quando ? "agendado" : "publicando agora (sai em segundos; vídeo pode levar alguns minutos)",
+            quando: created.scheduledAt,
+            fluxo: input.fluxo ? "será ligado quando o post sair" : "nenhum",
+          });
+        } catch (err) {
+          return fail(`Não deu para agendar: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+        }
+      },
+    );
+
+    server.registerTool(
+      "listar_agendados",
+      {
+        title: "Listar posts agendados",
+        description: "Posts da Agenda: os próximos a sair e os últimos publicados, cancelados ou com falha.",
+        inputSchema: z.object({}),
+      },
+      async () => {
+        const account = await firstAccount();
+        if (!account) return fail("Nenhuma conta do Instagram conectada.");
+        const posts = await listScheduledPosts(account.id);
+        return json(
+          posts.map((p) => ({
+            id: p.id,
+            tipo: KIND_LABEL[p.kind],
+            situacao: p.status,
+            quando: p.scheduledAt,
+            legenda: p.caption?.slice(0, 160) ?? null,
+            midias: p.media.length,
+            link: p.permalink,
+            erro: p.lastError,
+            com_fluxo: p.hasTrigger,
+          })),
+        );
+      },
+    );
+
+    server.registerTool(
+      "cancelar_agendado",
+      {
+        title: "Cancelar post agendado",
+        description: "Cancela um post que ainda não começou a ser publicado.",
+        inputSchema: z.object({ id: z.string().uuid() }),
+      },
+      async ({ id }) => {
+        const ok = await cancelScheduledPost(id);
+        return ok ? json({ id, cancelado: true }) : fail("Esse post não existe ou já começou a ser publicado.");
+      },
+    );
+
     void db; // mantém o cliente aquecido entre chamadas
   },
   {
     serverInfo: { name: "aut-space", version: "1.0.0" },
     instructions:
       "Aut Space automatiza o Instagram pela API oficial da Meta: comentário com palavra-chave vira direct. " +
-      "Para criar um fluxo: listar_modelos → listar_posts → criar_fluxo. Responda ao usuário em português.",
+      "Para criar um fluxo: listar_modelos → listar_posts → criar_fluxo. Para publicar: agendar_post (sempre confirme antes). Responda ao usuário em português.",
   },
 );

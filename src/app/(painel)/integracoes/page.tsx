@@ -20,6 +20,9 @@ const TOOLS = [
   ["ligar_fluxo", "Liga ou pausa um fluxo"],
   ["arquivar_fluxo", "Arquiva um fluxo"],
   ["listar_contatos", "Quem interagiu pelos fluxos"],
+  ["agendar_post", "Agenda ou publica foto, carrossel, Reel ou story (com fluxo opcional)"],
+  ["listar_agendados", "Posts agendados, publicados e com falha"],
+  ["cancelar_agendado", "Cancela um post que ainda não saiu"],
   ["ver_dados", "Alcance, interações, seguidores e desempenho de cada post (7 ou 30 dias)"],
 ];
 
