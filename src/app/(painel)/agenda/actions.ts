@@ -9,6 +9,7 @@ import {
   createUploadTarget,
   deleteResolvedPosts,
   isOurUrl,
+  updateScheduledPost,
   type MediaInput,
   type NewPost,
   type PostKind,
@@ -131,6 +132,30 @@ export async function createPostAction(draft: PostDraft): Promise<Result<{ id: s
       trigger: draft.trigger,
     });
     return { ok: true, id: created.id };
+  } catch (err) {
+    return { ok: false, error: message(err) };
+  }
+}
+
+/** Salva a edição de um post agendado: legenda, horário e capa. */
+export async function updatePostAction(input: {
+  id: string;
+  caption: string;
+  /** ISO do novo horário, ou null para não mexer. */
+  scheduledAt: string | null;
+  /** Endereço da capa nova, null para tirar, undefined para não mexer. */
+  coverUrl?: string | null;
+}): Promise<Result<object>> {
+  await requireSession();
+  try {
+    const account = await firstAccount();
+    if (input.coverUrl && !isOurUrl(input.coverUrl)) return { ok: false, error: "Capa inválida." };
+    await updateScheduledPost(account.id, input.id, {
+      caption: input.caption,
+      scheduledAt: input.scheduledAt ? new Date(input.scheduledAt) : null,
+      coverUrl: input.coverUrl,
+    });
+    return { ok: true };
   } catch (err) {
     return { ok: false, error: message(err) };
   }

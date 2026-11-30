@@ -25,6 +25,7 @@ const TOOLS = [
   ["preparar_envio_video", "Envia um vídeo do computador direto para a Meta (sem link público)"],
   ["agendar_post", "Agenda ou publica foto, carrossel, Reel ou story (com fluxo opcional)"],
   ["listar_agendados", "Posts agendados, publicados e com falha"],
+  ["editar_agendado", "Muda a legenda, o horário ou a capa de um post que ainda não saiu"],
   ["cancelar_agendado", "Cancela um post que ainda não saiu"],
   ["ver_dados", "Alcance, interações, seguidores e desempenho de cada post (7 ou 30 dias)"],
 ];

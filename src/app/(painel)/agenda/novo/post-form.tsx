@@ -25,7 +25,7 @@ const NUDGE_DEFAULT =
   "Ainda não apareceu que você me segue 👀\n\nMe segue no perfil e toca em “Já segui ✅” de novo. Assim que seguir, o link chega aqui sozinho.";
 
 /** Converte qualquer imagem para JPEG (o único formato de foto que a Meta aceita), com no máximo 1440 px de largura. */
-async function toJpeg(file: File): Promise<Blob> {
+export async function toJpeg(file: File): Promise<Blob> {
   const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, 1440 / bitmap.width);
   const canvas = document.createElement("canvas");
@@ -75,7 +75,7 @@ async function capturePoster(file: File): Promise<Blob | null> {
 }
 
 /** Data local no formato do campo datetime-local. */
-function localInputValue(date: Date) {
+export function localInputValue(date: Date) {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }

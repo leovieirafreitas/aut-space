@@ -1,5 +1,6 @@
 import { Suspense, type ReactNode } from "react";
 import { getSession } from "@/lib/session";
+import { getStorageUsage } from "@/lib/agenda";
 import { db } from "@/lib/db";
 import { TimezoneSync } from "./timezone-sync";
 import { Sidebar, SidebarSkeleton, type SidebarProfile } from "./sidebar";
@@ -33,9 +34,11 @@ async function SidebarWithProfile() {
     timezone = data?.timezone ?? null;
     profile = { email: session.email, username: data?.username ?? null, pictureUrl: data?.profile_picture_url ?? null };
   }
+  // Espaço usado pelos arquivos guardados (vídeos e fotos de posts que ainda vão sair).
+  const storage = session ? await getStorageUsage().catch(() => null) : null;
   return (
     <>
-      <Sidebar profile={profile} />
+      <Sidebar profile={profile} storage={storage} />
       {timezone && <TimezoneSync saved={timezone} />}
     </>
   );

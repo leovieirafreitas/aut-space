@@ -85,8 +85,8 @@ export async function deleteR2Objects(keys: string[]) {
 }
 
 /** Lista os objetos do bucket que começam com `prefix` (até 5.000), com a data de cada um. */
-export async function listR2Objects(prefix: string): Promise<{ key: string; modified: Date }[]> {
-  const found: { key: string; modified: Date }[] = [];
+export async function listR2Objects(prefix: string): Promise<{ key: string; modified: Date; size: number }[]> {
+  const found: { key: string; modified: Date; size: number }[] = [];
   let token: string | undefined;
   for (let page = 0; page < 5; page++) {
     const query: Record<string, string> = { "list-type": "2", prefix, "max-keys": "1000" };
@@ -97,7 +97,8 @@ export async function listR2Objects(prefix: string): Promise<{ key: string; modi
     for (const item of xml.match(/<Contents>[\s\S]*?<\/Contents>/g) ?? []) {
       const key = item.match(/<Key>([\s\S]*?)<\/Key>/)?.[1];
       const modified = item.match(/<LastModified>(.*?)<\/LastModified>/)?.[1];
-      if (key) found.push({ key: unescapeXml(key), modified: new Date(modified ?? 0) });
+      const size = Number(item.match(/<Size>(\d+)<\/Size>/)?.[1] ?? 0);
+      if (key) found.push({ key: unescapeXml(key), modified: new Date(modified ?? 0), size });
     }
     token = xml.match(/<NextContinuationToken>(.*?)<\/NextContinuationToken>/)?.[1];
     if (!token) break;

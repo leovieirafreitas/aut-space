@@ -20,7 +20,9 @@ import {
   createDirectReel,
   createScheduledPost,
   createUploadTarget,
+  getScheduledPost,
   listScheduledPosts,
+  updateScheduledPost,
   type PostKind,
 } from "./agenda";
 import { decryptSecret } from "./crypto";
@@ -578,6 +580,47 @@ export const mcpHandler = createMcpHandler(
             com_fluxo: p.hasTrigger,
           })),
         );
+      },
+    );
+
+    server.registerTool(
+      "editar_agendado",
+      {
+        title: "Editar post agendado",
+        description:
+          "Muda a legenda, o horário e/ou a capa (só Reel) de um post que ainda não saiu. Passe só o que vai mudar. " +
+          "`quando` no horário local do usuário (ex.: 2026-12-01T18:00). `capa_url`: JPEG em endereço https público " +
+          "(ou o capa_url de preparar_capa); `tirar_capa: true` remove a capa.",
+        inputSchema: z.object({
+          id: z.string().uuid(),
+          legenda: z.string().max(2200).optional(),
+          quando: z.string().optional(),
+          capa_url: z.string().url().optional(),
+          tirar_capa: z.boolean().optional(),
+        }),
+      },
+      async ({ id, legenda, quando, capa_url, tirar_capa }) => {
+        const account = await firstAccount();
+        if (!account) return fail("Nenhuma conta do Instagram conectada.");
+        const tz = await getAccountTimeZone();
+        try {
+          await updateScheduledPost(account.id, id, {
+            caption: legenda,
+            scheduledAt: quando ? parseLocalDateTime(quando, tz) : null,
+            coverUrl: capa_url ?? (tirar_capa ? null : undefined),
+          });
+          const post = await getScheduledPost(account.id, id);
+          return json({
+            id,
+            editado: true,
+            legenda: post?.caption?.slice(0, 160) ?? null,
+            quando: post ? formatDateTime(new Date(post.scheduledAt), tz) : null,
+            fuso: tz,
+            capa: post?.media[0]?.cover ? "definida" : "nenhuma",
+          });
+        } catch (err) {
+          return fail(`Não deu para editar: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+        }
       },
     );
 

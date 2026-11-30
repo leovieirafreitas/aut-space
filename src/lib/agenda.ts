@@ -219,7 +219,13 @@ const toPost = (r: Row): ScheduledPost => ({
   id: r.id,
   kind: r.kind,
   caption: r.caption,
-  media: (r.media ?? []).map((m) => ({ url: m.url, type: m.type, preview: m.preview ?? [], poster: m.poster ?? null })),
+  media: (r.media ?? []).map((m) => ({
+    url: m.url,
+    type: m.type,
+    preview: m.preview ?? [],
+    poster: m.poster ?? null,
+    cover: m.cover ?? null,
+  })),
   scheduledAt: r.scheduled_at,
   status: r.status,
   permalink: r.permalink,
@@ -422,6 +428,15 @@ export async function createUploadTarget(
 ): Promise<{ uploadUrl: string; publicUrl: string; storage: "r2" | "supabase" }> {
   const ext = MIME_EXT[mime];
   if (!ext) throw new Error("Formato não aceito. Use imagem JPEG ou vídeo MP4/MOV.");
+  // Limite de 5 GB por cliente: o que já está guardado mais este arquivo não pode passar disso.
+  const usage = await getStorageUsage(true);
+  if (usage.usedBytes + size > usage.limitBytes) {
+    const free = Math.max(0, usage.limitBytes - usage.usedBytes);
+    throw new Error(
+      `Armazenamento cheio: restam ${(free / 1048576).toFixed(0)} MB dos 5 GB e este arquivo tem ${(size / 1048576).toFixed(0)} MB. ` +
+        "Os arquivos são apagados quando os posts saem; cancele ou espere algum post agendado sair.",
+    );
+  }
   const name = `painel/${new Date().toISOString().slice(0, 10)}/${randomBytes(16).toString("hex")}.${ext}`;
   if (r2Enabled()) {
     if (size <= 0 || size > R2_MAX_BYTES) throw new Error("O arquivo passa de 5 GB.");
@@ -449,4 +464,105 @@ export async function deleteResolvedPosts(accountId: string, id?: string): Promi
   }
   await deleteStoredUrls(posters).catch(() => {});
   return (data ?? []).length;
+}
+
+/** Um post da Agenda, para a tela de edição. */
+export async function getScheduledPost(accountId: string, id: string): Promise<ScheduledPost | null> {
+  const { data } = await db().from("scheduled_posts").select(COLUMNS).eq("account_id", accountId).eq("id", id).maybeSingle<Row>();
+  return data ? toPost(data) : null;
+}
+
+/**
+ * Edita um post que ainda não saiu: legenda, horário e capa (só Reel).
+ * A legenda e a capa vão para a Meta junto com o vídeo, então, se o vídeo já tinha sido entregue adiantado,
+ * a entrega é refeita com os dados novos (o arquivo continua guardado até o post sair).
+ * `coverUrl`: endereço novo, `null` para tirar a capa, ou `undefined` para não mexer.
+ */
+export async function updateScheduledPost(
+  accountId: string,
+  id: string,
+  changes: { caption?: string | null; scheduledAt?: Date | null; coverUrl?: string | null },
+): Promise<void> {
+  const { data: row } = await db()
+    .from("scheduled_posts")
+    .select("kind, status, caption, media, scheduled_at")
+    .eq("account_id", accountId)
+    .eq("id", id)
+    .maybeSingle<{ kind: PostKind; status: string; caption: string | null; media: (MediaInput & Record<string, unknown>)[]; scheduled_at: string }>();
+  if (!row) throw new Error("Post não encontrado.");
+  if (row.status !== "scheduled") throw new Error("Esse post já começou a ser publicado e não dá mais para editar.");
+
+  const media = [...(row.media ?? [])];
+  const first = media[0];
+  const captionChanged = changes.caption !== undefined && (changes.caption?.trim() || null) !== row.caption;
+  const coverChanged = changes.coverUrl !== undefined && (changes.coverUrl ?? null) !== (first?.cover ?? null);
+  if ((captionChanged || coverChanged) && !first?.url) {
+    throw new Error("O vídeo deste post foi direto para a Meta com a legenda e a capa antigas. Cancele e crie o post de novo para mudar.");
+  }
+  if ((changes.caption?.length ?? 0) > 2200) throw new Error("A legenda pode ter até 2.200 caracteres.");
+
+  const update: Record<string, unknown> = {};
+  if (changes.caption !== undefined) update.caption = changes.caption?.trim() || null;
+  if (changes.scheduledAt) {
+    const delta = changes.scheduledAt.getTime() - Date.now();
+    if (Number.isNaN(delta)) throw new Error("Data inválida.");
+    if (delta < -5 * 60_000) throw new Error("A data já passou.");
+    if (delta > 75 * 86_400_000) throw new Error("Dá para agendar com até 75 dias de antecedência.");
+    if (!first?.url && delta > DIRECT_UPLOAD_MAX_AHEAD_MS) {
+      throw new Error("O vídeo deste post já está na Meta, que guarda por 24 horas: o novo horário precisa ser nas próximas 20 horas.");
+    }
+    update.scheduled_at = changes.scheduledAt.toISOString();
+  }
+
+  let oldCover: string | null = null;
+  if (coverChanged) {
+    if (row.kind !== "REELS") throw new Error("Capa só vale para Reel.");
+    if (changes.coverUrl) {
+      const problem = checkMediaUrl(changes.coverUrl);
+      if (problem) throw new Error(`Capa: ${problem}`);
+    }
+    oldCover = (first.cover as string | null | undefined) ?? null;
+    // Sem capa: a miniatura volta a ser o que era (um quadro do vídeo), se ainda existir.
+    const poster = changes.coverUrl ?? (first.poster && first.poster !== oldCover ? first.poster : null);
+    media[0] = { ...first, cover: changes.coverUrl ?? null, poster };
+    update.media = media;
+  }
+  // Legenda ou capa mudou: a entrega adiantada (se houve) é descartada e refeita com os dados novos.
+  if (captionChanged || coverChanged) Object.assign(update, { container_id: null, children_ids: null });
+  if (Object.keys(update).length === 0) return;
+
+  const { data: done, error } = await db()
+    .from("scheduled_posts")
+    .update({ ...update, last_error: null, attempts: 0 })
+    .eq("id", id)
+    .eq("status", "scheduled")
+    .select("id");
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  if (!done?.length) throw new Error("Esse post acabou de começar a ser publicado e não dá mais para editar.");
+  if (oldCover && oldCover !== changes.coverUrl) await deleteStoredUrls([oldCover]).catch(() => {});
+}
+
+/** Limite de armazenamento por cliente. */
+export const STORAGE_LIMIT_BYTES = 5 * 1024 * 1024 * 1024;
+
+let usageCache: { at: number; bytes: number } | null = null;
+
+/** Quanto espaço os arquivos guardados ocupam agora (R2 + Supabase). Fica em memória por 1 minuto. */
+export async function getStorageUsage(fresh = false): Promise<{ usedBytes: number; limitBytes: number }> {
+  if (!fresh && usageCache && Date.now() - usageCache.at < 60_000) {
+    return { usedBytes: usageCache.bytes, limitBytes: STORAGE_LIMIT_BYTES };
+  }
+  let bytes = 0;
+  if (r2Enabled()) {
+    for (const object of await listR2Objects("painel/").catch(() => [])) bytes += object.size;
+  }
+  for (const top of ["painel", "mcp"]) {
+    const { data: days } = await db().storage.from("posts").list(top, { limit: 1000 });
+    for (const day of days ?? []) {
+      const { data: files } = await db().storage.from("posts").list(`${top}/${day.name}`, { limit: 1000 });
+      for (const file of files ?? []) bytes += Number((file.metadata as { size?: number } | null)?.size ?? 0);
+    }
+  }
+  usageCache = { at: Date.now(), bytes };
+  return { usedBytes: bytes, limitBytes: STORAGE_LIMIT_BYTES };
 }

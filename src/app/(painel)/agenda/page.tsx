@@ -74,6 +74,16 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
           {params.excluidos === "1" ? "1 post excluído do histórico." : `${params.excluidos} posts excluídos do histórico.`}
         </Notice>
       )}
+      {params.editado === "1" && (
+        <Notice tone="ok" icon="check">
+          Alterações salvas. O post sai com a legenda, a capa e o horário novos.
+        </Notice>
+      )}
+      {params.erro === "editar" && (
+        <Notice tone="warn" icon="alert">
+          Esse post já começou a ser publicado (ou já saiu) e não dá mais para editar.
+        </Notice>
+      )}
       {params.erro === "cancelar" && (
         <Notice tone="warn" icon="alert">
           Não deu para cancelar: esse post já começou a ser publicado.
@@ -182,7 +192,13 @@ function PostTable({ posts, tzLabel }: { posts: ScheduledPost[]; tzLabel: string
                 </td>
                 <td className="text-right">
                   {p.status === "scheduled" && (
-                    <form action={cancelPostAction}>
+                    <Link href={`/agenda/${p.id}/editar`} className="btn btn-ghost btn-sm">
+                      <Icon name="edit" />
+                      Editar
+                    </Link>
+                  )}
+                  {p.status === "scheduled" && (
+                    <form action={cancelPostAction} className="inline-block">
                       <input type="hidden" name="id" value={p.id} />
                       <button type="submit" className="btn btn-ghost btn-sm btn-danger">
                         Cancelar

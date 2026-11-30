@@ -37,7 +37,40 @@ export const NAV: NavGroup[] = [
   },
 ];
 
-export function Sidebar({ profile }: { profile: SidebarProfile }) {
+export type SidebarStorage = { usedBytes: number; limitBytes: number } | null;
+
+const size = (bytes: number) =>
+  bytes >= 1024 ** 3
+    ? `${(bytes / 1024 ** 3).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} GB`
+    : `${Math.round(bytes / 1024 ** 2).toLocaleString("pt-BR")} MB`;
+
+/** Espaço usado pelos arquivos de posts que ainda vão sair, contra o limite do plano. */
+function StorageMeter({ storage }: { storage: NonNullable<SidebarStorage> }) {
+  const pct = Math.min(100, (storage.usedBytes / storage.limitBytes) * 100);
+  const color = pct >= 90 ? "var(--err)" : pct >= 70 ? "var(--warn)" : "var(--info)";
+  return (
+    <div className="px-1.5 pb-3">
+      <div className="mb-1.5 flex items-baseline justify-between text-[12px]">
+        <span className="text-fg-2">Armazenamento</span>
+        <span className="tabular-nums text-fg-3">
+          {size(storage.usedBytes)} de {size(storage.limitBytes)}
+        </span>
+      </div>
+      <div
+        className="h-1.5 overflow-hidden rounded-full bg-panel-2"
+        role="progressbar"
+        aria-label="Armazenamento usado"
+        aria-valuenow={Math.round(pct)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div className="h-full rounded-full" style={{ width: `${Math.max(pct, storage.usedBytes > 0 ? 2 : 0)}%`, background: color }} />
+      </div>
+    </div>
+  );
+}
+
+export function Sidebar({ profile, storage = null }: { profile: SidebarProfile; storage?: SidebarStorage }) {
   const pathname = usePathname();
   // A gaveta do celular fica aberta só na página em que foi aberta: trocar de página fecha.
   const [openOn, setOpenOn] = useState<string | null>(null);
@@ -106,6 +139,7 @@ export function Sidebar({ profile }: { profile: SidebarProfile }) {
         </nav>
 
         <div className="border-t border-line p-3">
+          {storage && <StorageMeter storage={storage} />}
           {profile ? (
             <div className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5">
               <Avatar profile={profile} />
