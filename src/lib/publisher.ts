@@ -240,11 +240,15 @@ async function continuePost(token: string, igUserId: string, post: PostRow): Pro
   }
 
   const mediaId = await publishContainer(token, igUserId, post.container_id);
+  // Link do post: a Meta às vezes demora uns segundos para devolver, então tenta até 3 vezes.
   let permalink: string | null = null;
-  try {
-    permalink = (await getMedia(token, mediaId)).permalink;
-  } catch {
-    // o link do post é bônus
+  for (let attempt = 0; attempt < 3 && !permalink; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 2000));
+    try {
+      permalink = (await getMedia(token, mediaId)).permalink;
+    } catch {
+      // segue sem o link: o post já saiu
+    }
   }
   const publishedAt = new Date().toISOString();
   const automationId = post.trigger ? await attachTrigger(post, mediaId, permalink, publishedAt) : null;

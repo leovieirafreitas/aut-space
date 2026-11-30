@@ -10,6 +10,7 @@ import { applyAccountTimeZone } from "@/lib/timezone";
 import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
 import { cancelPostAction, deletePostAction } from "./actions";
+import { PostLink } from "./copy-link";
 import { PostPreview } from "./post-preview";
 
 export const metadata: Metadata = { title: "Agenda" };
@@ -157,6 +158,7 @@ function PostTable({ posts, tzLabel }: { posts: ScheduledPost[]; tzLabel: string
                         {KIND[p.kind]}
                         {p.media.length > 1 ? ` · ${p.media.length} itens` : ""}
                       </p>
+                      {p.permalink && <PostLink url={p.permalink} />}
                     </div>
                   </div>
                 </td>
