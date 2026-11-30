@@ -130,20 +130,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
 
         <Step n={2} title="Quais palavras disparam?" hint="Digite a palavra e aperte Enter. Não importa maiúscula, minúscula ou acento.">
           <input type="hidden" name="keywords" value={parsedKeywords.join(", ")} />
-          <div className="input flex min-h-[42px] flex-wrap items-center gap-1.5 py-1.5 focus-within:border-white/40">
-            {tags.map((tag) => (
-              <span key={tag} className="tag gap-1 pr-1 text-fg">
-                {tag}
-                <button
-                  type="button"
-                  onClick={() => setTags(tags.filter((t) => t !== tag))}
-                  className="grid size-4 place-items-center rounded text-fg-3 hover:bg-white/10 hover:text-fg"
-                  aria-label={`Remover ${tag}`}
-                >
-                  <Icon name="x" className="size-3" />
-                </button>
-              </span>
-            ))}
+          <div className="flex gap-2">
             <input
               value={draft}
               onChange={(e) => {
@@ -152,19 +139,43 @@ export function FlowForm({ template, account, media, edit }: Props) {
                 else setDraft(value);
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" || e.key === "NumpadEnter") {
                   e.preventDefault();
+                  if (e.nativeEvent.isComposing) return;
                   if (draft.trim()) addTags(draft);
                 } else if (e.key === "Backspace" && !draft && tags.length) {
                   setTags(tags.slice(0, -1));
                 }
               }}
-              onBlur={() => draft.trim() && addTags(draft)}
-              placeholder={tags.length ? "Adicionar outra…" : "Ex.: QUERO e Enter"}
+              placeholder="Digite a palavra e aperte Enter"
               aria-label="Nova palavra-chave"
-              className="min-w-[140px] flex-1 border-0 bg-transparent p-1 text-[14px] text-fg outline-none placeholder:text-fg-3"
+              enterKeyHint="done"
+              className="input flex-1"
             />
+            <button type="button" onClick={() => draft.trim() && addTags(draft)} className="btn" disabled={!draft.trim()}>
+              <Icon name="plus" />
+              Adicionar
+            </button>
           </div>
+          {tags.length > 0 ? (
+            <ul className="mt-3 flex flex-wrap gap-1.5" aria-label="Palavras-chave">
+              {tags.map((tag) => (
+                <li key={tag} className="tag gap-1 pr-1 text-fg">
+                  {tag}
+                  <button
+                    type="button"
+                    onClick={() => setTags(tags.filter((t) => t !== tag))}
+                    className="grid size-4 place-items-center rounded text-fg-3 hover:bg-white/10 hover:text-fg"
+                    aria-label={`Remover ${tag}`}
+                  >
+                    <Icon name="x" className="size-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="field-hint">Nenhuma palavra ainda.</p>
+          )}
         </Step>
 
         <Step
