@@ -96,7 +96,7 @@ async function Actions() {
   if (!session) return <LoggedOutActions />;
   return (
     <div className="mt-8 flex flex-wrap items-center gap-2.5">
-      <Link href="/fluxos" className="btn btn-solid">
+      <Link href="/inicio" className="btn btn-solid">
         Abrir o painel
         <Icon name="arrow" />
       </Link>

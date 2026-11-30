@@ -33,3 +33,14 @@ const dateTimeFormat = new Intl.DateTimeFormat("pt-BR", {
 export function formatDateTime(date: Date): string {
   return dateTimeFormat.format(date).replace(/\./g, "").replace(" de ", " ");
 }
+
+/** "agora", "há 5 min", "há 3 h", "há 2 dias". */
+export function formatAgo(ms: number): string {
+  const min = Math.floor(ms / 60_000);
+  if (min < 1) return "agora";
+  if (min < 60) return `há ${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `há ${h} h`;
+  const d = Math.floor(h / 24);
+  return `há ${d} ${d === 1 ? "dia" : "dias"}`;
+}

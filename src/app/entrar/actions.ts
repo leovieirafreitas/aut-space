@@ -33,5 +33,5 @@ export async function loginAction(_prev: LoginState, formData: FormData): Promis
   }
 
   (await cookies()).set(SESSION_COOKIE, sealSession({ email }), sessionCookieOptions());
-  redirect("/fluxos");
+  redirect("/inicio");
 }

@@ -13,6 +13,13 @@ type NavGroup = { title: string; items: NavItem[] };
 
 export const NAV: NavGroup[] = [
   {
+    title: "Análises",
+    items: [
+      { label: "Início", href: "/inicio", icon: "home", hint: "Resumo de hoje" },
+      { label: "Dados", href: "/dados", icon: "chart", hint: "Alcance e interações" },
+    ],
+  },
+  {
     title: "Automação",
     items: [
       { label: "Modelos", href: "/modelos", icon: "grid", hint: "Comece em 1 minuto" },
@@ -21,7 +28,6 @@ export const NAV: NavGroup[] = [
     ],
   },
   { title: "Publicação", items: [{ label: "Agenda", href: "/agenda", icon: "cal", hint: "Posts agendados" }] },
-  { title: "Análises", items: [{ label: "Dados", href: "/dados", icon: "chart" }] },
   {
     title: "Conta",
     items: [
@@ -42,7 +48,7 @@ export function Sidebar({ profile }: { profile: SidebarProfile }) {
     <>
       {/* Celular: barra de cima com o botão do menu */}
       <div className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-line bg-sidebar/95 px-4 backdrop-blur lg:hidden">
-        <Brand href="/fluxos" />
+        <Brand href="/inicio" />
         <button type="button" onClick={() => setOpen(true)} className="btn btn-ghost btn-sm" aria-label="Abrir menu">
           <Icon name="menu" className="size-5" />
         </button>
@@ -63,7 +69,7 @@ export function Sidebar({ profile }: { profile: SidebarProfile }) {
         }`}
       >
         <div className="flex h-14 items-center justify-between px-4">
-          <Brand href="/fluxos" />
+          <Brand href="/inicio" />
           <button type="button" onClick={() => setOpen(false)} className="btn btn-ghost btn-sm lg:hidden" aria-label="Fechar menu">
             <Icon name="x" />
           </button>
@@ -148,7 +154,7 @@ export function SidebarSkeleton() {
   return (
     <aside className="hidden h-dvh w-[256px] flex-none border-r border-line bg-sidebar lg:sticky lg:top-0 lg:block">
       <div className="flex h-14 items-center px-4">
-        <Brand href="/fluxos" />
+        <Brand href="/inicio" />
       </div>
     </aside>
   );
