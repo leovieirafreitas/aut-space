@@ -6,6 +6,7 @@ import type { InstagramMedia } from "@/lib/instagram";
 import { findKeyword, parseKeywords, renderTemplate } from "@/lib/matching";
 import { createFlowAction, updateFlowAction, type FormState } from "./actions";
 import { MediaThumb } from "@/components/media-thumb";
+import { MediaPicker } from "./media-picker";
 
 type Props = {
   template: {
@@ -48,6 +49,9 @@ export function FlowForm({ template, account, media, edit }: Props) {
   const [replyOn, setReplyOn] = useState(edit ? edit.publicReply !== null : true);
   const [publicReply, setPublicReply] = useState(edit?.publicReply ?? template.defaults.publicReply);
   const [testComment, setTestComment] = useState("");
+  // Grade com os 12 posts mais recentes; os outros ficam na janela "Ver mais posts".
+  const [gridMedia, setGridMedia] = useState(() => media.slice(0, 12));
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [gateText, setGateText] = useState(edit?.gateText ?? template.defaults.gateText ?? "");
   const [nudgeText, setNudgeText] = useState(edit?.nudgeText ?? template.defaults.nudgeText ?? "");
   // Prévia do portão: simular quem já segue ou quem ainda não segue.
@@ -61,7 +65,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
     linkUrl && !/\{\{\s*link\s*\}\}/i.test(dmText) ? `${dmText}\n{{link}}` : dmText,
     vars,
   );
-  const selected = media.find((m) => m.id === mediaId);
+  const selected = gridMedia.find((m) => m.id === mediaId) ?? media.find((m) => m.id === mediaId);
   const gate = template.gate;
 
   return (
@@ -72,12 +76,12 @@ export function FlowForm({ template, account, media, edit }: Props) {
       <input type="hidden" name="mediaId" value={mediaId} />
 
       <div className="grid content-start gap-4">
-        <Step n={1} title="Qual post?" hint={`Os ${media.length} posts mais recentes de @${account.username}.`}>
+        <Step n={1} title="Qual post?" hint={`Os posts mais recentes de @${account.username}. Use “Ver mais posts” para os antigos.`}>
           {media.length === 0 ? (
             <p className="text-sm text-fg-3">Nenhum post encontrado nessa conta.</p>
           ) : (
             <ul className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6" role="radiogroup" aria-label="Post">
-              {media.map((m) => {
+              {gridMedia.map((m) => {
                 const active = m.id === mediaId;
                 return (
                   <li key={m.id}>
@@ -100,6 +104,22 @@ export function FlowForm({ template, account, media, edit }: Props) {
                 );
               })}
             </ul>
+          )}
+          <button type="button" onClick={() => setPickerOpen(true)} className="btn btn-sm mt-3">
+            <Icon name="grid" />
+            Ver mais posts
+          </button>
+          {pickerOpen && (
+            <MediaPicker
+              accountId={account.id}
+              selectedId={mediaId}
+              onClose={() => setPickerOpen(false)}
+              onPick={(m) => {
+                setMediaId(m.id);
+                setGridMedia((prev) => [m, ...prev.filter((x) => x.id !== m.id)].slice(0, 12));
+                setPickerOpen(false);
+              }}
+            />
           )}
           {selected && (
             <p className="mt-3 line-clamp-2 text-sm text-fg-3">

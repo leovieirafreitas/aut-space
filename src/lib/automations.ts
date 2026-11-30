@@ -1,7 +1,7 @@
 import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
-import { getMedia, listMedia, type InstagramMedia } from "./instagram";
+import { getMedia, listMedia, listMediaPage, type InstagramMedia } from "./instagram";
 
 /* Leitura e escrita dos gatilhos, execuções e contatos para as telas do painel. */
 
@@ -279,6 +279,15 @@ async function accountToken(accountId: string): Promise<string> {
   );
   if (!row) throw new Error("Conta não encontrada.");
   return decryptSecret(row.access_token_enc);
+}
+
+/** Uma página de posts de uma conta (janela "Ver mais posts"). */
+export async function listAccountMediaPage(accountId: string, after?: string) {
+  const row = check(
+    await db().from("accounts").select("ig_user_id").eq("id", accountId).single<{ ig_user_id: string }>(),
+  );
+  if (!row) throw new Error("Conta não encontrada.");
+  return listMediaPage(await accountToken(accountId), row.ig_user_id, 24, after);
 }
 
 /** Posts recentes de uma conta, para escolher no formulário. */

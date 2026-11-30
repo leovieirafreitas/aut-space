@@ -6,6 +6,7 @@ import {
   createAutomation,
   deleteAutomation,
   getAutomation,
+  listAccountMediaPage,
   setAutomationActive,
   setAutomationArchived,
   updateAutomation,
@@ -14,6 +15,7 @@ import {
 import { runAutomations } from "@/lib/engine";
 import { parseKeywords } from "@/lib/matching";
 import { getTemplate } from "@/lib/templates";
+import type { InstagramMedia } from "@/lib/instagram";
 import { db } from "@/lib/db";
 
 export type FormState = { error?: string };
@@ -147,4 +149,17 @@ export async function runNowAction(formData: FormData) {
     query = "verificado=erro";
   }
   redirect(`/fluxos/${id}?${query}`);
+}
+
+/** Janela "Ver mais posts": carrega mais uma página de posts da conta. */
+export async function loadMoreMediaAction(
+  accountId: string,
+  after?: string,
+): Promise<{ media: InstagramMedia[]; next: string | null; error?: string }> {
+  await requireSession();
+  try {
+    return await listAccountMediaPage(accountId, after);
+  } catch (err) {
+    return { media: [], next: null, error: failure(err) };
+  }
 }

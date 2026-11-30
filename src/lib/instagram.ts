@@ -214,8 +214,25 @@ function toMedia(item: Json): InstagramMedia {
 
 /** Posts mais recentes da conta (do mais novo para o mais velho). */
 export async function listMedia(token: string, igUserId: string, limit = 24): Promise<InstagramMedia[]> {
-  const json = await graphGet(`${igUserId}/media`, token, { fields: MEDIA_FIELDS, limit: String(limit) });
-  return (Array.isArray(json.data) ? (json.data as Json[]) : []).map(toMedia);
+  return (await listMediaPage(token, igUserId, limit)).media;
+}
+
+/** Uma página de posts, com o cursor da próxima. */
+export async function listMediaPage(
+  token: string,
+  igUserId: string,
+  limit = 24,
+  after?: string,
+): Promise<{ media: InstagramMedia[]; next: string | null }> {
+  const params: Record<string, string> = { fields: MEDIA_FIELDS, limit: String(limit) };
+  if (after) params.after = after;
+  const json = await graphGet(`${igUserId}/media`, token, params);
+  const paging = (json.paging ?? {}) as Json;
+  const cursors = (paging.cursors ?? {}) as Json;
+  return {
+    media: (Array.isArray(json.data) ? (json.data as Json[]) : []).map(toMedia),
+    next: paging.next && typeof cursors.after === "string" ? cursors.after : null,
+  };
 }
 
 /** Um post específico. */
