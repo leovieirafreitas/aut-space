@@ -7,6 +7,7 @@ import { MediaThumb } from "@/components/media-thumb";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { requireSession } from "@/lib/auth";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { formatDateTime } from "@/lib/format";
 import { getStoredDashboard, refreshDashboards, type AccountTotals, type Period, type PostStats } from "@/lib/insights";
 import { DailyBars } from "./charts";
@@ -60,6 +61,7 @@ function Skeleton() {
 
 async function Content({ searchParams }: { searchParams: PageProps<"/dados">["searchParams"] }) {
   await requireSession();
+  await applyAccountTimeZone();
   const params = await searchParams;
   const period: Period = params.dias === "30" ? 30 : 7;
   const sort: SortKey = typeof params.ordem === "string" && params.ordem in SORTS ? (params.ordem as SortKey) : "interacoes";

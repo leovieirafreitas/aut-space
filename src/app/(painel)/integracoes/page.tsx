@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { requireSession } from "@/lib/auth";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { listApiTokens } from "@/lib/api-tokens";
 import { formatDateTime } from "@/lib/format";
 import { revokeTokenAction } from "./actions";
@@ -42,6 +43,7 @@ export default function IntegrationsPage(props: PageProps<"/integracoes">) {
 
 async function Content({ searchParams }: { searchParams: PageProps<"/integracoes">["searchParams"] }) {
   await requireSession();
+  await applyAccountTimeZone();
   const [{ revogada }, tokens] = await Promise.all([searchParams, listApiTokens()]);
 
   return (

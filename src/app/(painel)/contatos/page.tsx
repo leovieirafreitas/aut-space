@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import { Icon } from "@/components/icons";
 import { PageHeader } from "@/components/page-header";
 import { requireSession } from "@/lib/auth";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { listContacts } from "@/lib/automations";
 import { formatDateTime } from "@/lib/format";
 
@@ -24,6 +25,7 @@ export default function ContactsPage() {
 
 async function ContactList() {
   await requireSession();
+  await applyAccountTimeZone();
   const contacts = await listContacts();
 
   if (contacts.length === 0) {

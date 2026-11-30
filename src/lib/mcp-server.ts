@@ -16,6 +16,8 @@ import {
 import { readFlowForm } from "./flow-input";
 import { TEMPLATES } from "./templates";
 import { cancelScheduledPost, createScheduledPost, listScheduledPosts, type PostKind } from "./agenda";
+import { formatDateTime } from "./format";
+import { getAccountTimeZone, parseLocalDateTime } from "./timezone";
 import { getStoredDashboard, loadDashboard } from "./insights";
 
 /*
@@ -285,9 +287,6 @@ export const mcpHandler = createMcpHandler(
 
     const KINDS: Record<string, PostKind> = { foto: "IMAGE", carrossel: "CAROUSEL", reel: "REELS", story: "STORIES" };
     const KIND_LABEL: Record<PostKind, string> = { IMAGE: "foto", CAROUSEL: "carrossel", REELS: "reel", STORIES: "story" };
-    /** Data sem fuso (ex.: "2026-12-01T18:00") é lida no horário de Brasília. */
-    const parseWhen = (raw: string) => new Date(/([zZ]|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}-03:00`);
-
     server.registerTool(
       "agendar_post",
       {
@@ -296,7 +295,7 @@ export const mcpHandler = createMcpHandler(
           "Agenda (ou publica na hora) uma foto, carrossel, Reel ou story no Instagram. " +
           "As mídias precisam estar em endereços https públicos: imagem em JPEG, vídeo em MP4. " +
           "Foto = 1 imagem; reel = 1 vídeo; story = 1 imagem ou vídeo; carrossel = 2 a 10 itens. " +
-          "`quando` é a data e hora (ex.: 2026-12-01T18:00, horário de Brasília); sem `quando`, publica agora. " +
+          "`quando` é a data e hora no horário local do usuário (ex.: 2026-12-01T18:00, sem fuso: o sistema usa o fuso salvo na conta); sem `quando`, publica agora. " +
           "Opcional: `fluxo` liga uma automação de comentário → direct no post assim que ele for publicado. " +
           "Confirme com o usuário a legenda, a mídia e o horário antes de chamar.",
         inputSchema: z.object({
@@ -320,13 +319,14 @@ export const mcpHandler = createMcpHandler(
       async (input) => {
         const account = await firstAccount();
         if (!account) return fail("Nenhuma conta do Instagram conectada.");
+        const tz = await getAccountTimeZone();
         try {
           const created = await createScheduledPost({
             accountId: account.id,
             kind: KINDS[input.tipo],
             caption: input.legenda ?? null,
             media: input.midias.map((m) => ({ url: m.url, type: m.tipo === "video" ? "video" : "image" })),
-            scheduledAt: input.quando ? parseWhen(input.quando) : null,
+            scheduledAt: input.quando ? parseLocalDateTime(input.quando, tz) : null,
             trigger: input.fluxo
               ? {
                   template: input.fluxo.modelo,
@@ -343,7 +343,9 @@ export const mcpHandler = createMcpHandler(
             id: created.id,
             conta: account.username,
             situacao: input.quando ? "agendado" : "publicando agora (sai em segundos; vídeo pode levar alguns minutos)",
-            quando: created.scheduledAt,
+            quando: formatDateTime(new Date(created.scheduledAt), tz),
+            fuso: tz,
+            quando_utc: created.scheduledAt,
             fluxo: input.fluxo ? "será ligado quando o post sair" : "nenhum",
           });
         } catch (err) {
@@ -362,13 +364,14 @@ export const mcpHandler = createMcpHandler(
       async () => {
         const account = await firstAccount();
         if (!account) return fail("Nenhuma conta do Instagram conectada.");
-        const posts = await listScheduledPosts(account.id);
+        const [posts, tz] = await Promise.all([listScheduledPosts(account.id), getAccountTimeZone()]);
         return json(
           posts.map((p) => ({
             id: p.id,
             tipo: KIND_LABEL[p.kind],
             situacao: p.status,
-            quando: p.scheduledAt,
+            quando: formatDateTime(new Date(p.scheduledAt), tz),
+            quando_utc: p.scheduledAt,
             legenda: p.caption?.slice(0, 160) ?? null,
             midias: p.media.length,
             link: p.permalink,

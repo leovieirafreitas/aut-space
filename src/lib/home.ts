@@ -1,5 +1,6 @@
 import "server-only";
 import { db } from "./db";
+import { getAccountTimeZone, monthStart } from "./timezone";
 
 /* Início: resumo do mês e atividade recente das automações, tudo do nosso banco (abre na hora). */
 
@@ -21,12 +22,6 @@ export type HomeSummary = {
   activity: ActivityItem[];
 };
 
-function monthStartIso() {
-  // Começo do mês no horário de Brasília (UTC-3).
-  const now = new Date(Date.now() - 3 * 3600_000);
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 3)).toISOString();
-}
-
 type RunRow = {
   automation_id: string;
   commenter_username: string | null;
@@ -37,7 +32,7 @@ type RunRow = {
 };
 
 export async function loadHome(): Promise<HomeSummary> {
-  const since = monthStartIso();
+  const since = monthStart(await getAccountTimeZone()).toISOString();
   const head = { count: "exact" as const, head: true };
   const [sentRuns, sentFollowups, contacts, flows, runs, gates, followups] = await Promise.all([
     db().from("automation_runs").select("id", head).eq("dm_status", "sent").gte("updated_at", since),

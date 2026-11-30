@@ -6,6 +6,7 @@ import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { MediaThumb } from "@/components/media-thumb";
 import { requireSession } from "@/lib/auth";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { countAutomations, listAutomations } from "@/lib/automations";
 import { getTemplate } from "@/lib/templates";
 import { archiveFlowAction, deleteFlowAction, toggleFlowAction, unarchiveFlowAction } from "./actions";
@@ -34,6 +35,7 @@ export default function FlowsPage(props: PageProps<"/fluxos">) {
 
 async function FlowList({ searchParams }: { searchParams: PageProps<"/fluxos">["searchParams"] }) {
   await requireSession();
+  await applyAccountTimeZone();
   const query = await searchParams;
   const archived = query.aba === "arquivados";
   const [flows, counts] = await Promise.all([listAutomations({ archived }), countAutomations()]);

@@ -83,6 +83,10 @@ export async function mirrorMedia(m: MediaInput): Promise<{ path: string; url: s
   }
 }
 
+/** Container da Meta vale 24 h: envio direto só para publicar agora ou nas próximas 20 h. */
+export const DIRECT_UPLOAD_MAX_AHEAD_MS = 20 * 60 * 60 * 1000;
+const OUR_BUCKET = "/storage/v1/object/public/posts/";
+
 /** Confere as regras do Instagram e devolve o erro em português, ou null se está tudo certo. */
 export function validatePost(post: NewPost): string | null {
   const { kind, media } = post;
@@ -132,6 +136,9 @@ export async function createScheduledPost(post: NewPost): Promise<{ id: string; 
   const scheduledAt = (post.scheduledAt ?? new Date()).toISOString();
   const media = await Promise.all(
     post.media.map(async (m) => {
+      if (m.url.includes(OUR_BUCKET)) {
+        return { path: m.url.split(OUR_BUCKET)[1] ?? null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg" };
+      }
       const copy = await mirrorMedia(m);
       return copy
         ? { path: copy.path, url: copy.url, type: m.type, mime: copy.mime, source: m.url }
@@ -218,4 +225,80 @@ export async function cancelScheduledPost(id: string): Promise<boolean> {
     .select("id");
   if (error) throw new Error(`Supabase: ${error.message}`);
   return (data ?? []).length > 0;
+}
+
+function buildTrigger(t: NewPost["trigger"]): PostTrigger | null {
+  if (!t) return null;
+  return {
+    template: t.template,
+    keywords: parseKeywords(t.keywords.join(",")),
+    dm_text: t.dmText.trim(),
+    link_url: t.linkUrl ?? null,
+    public_reply_text: t.publicReplyText?.trim() || null,
+    gate_text: t.gateText?.trim() || null,
+    nudge_text: t.nudgeText?.trim() || null,
+  };
+}
+
+/**
+ * Reel cujo vídeo já foi enviado direto para a Meta (container pronto). Não tem link nem arquivo guardado:
+ * na hora marcada o publicador só confirma a publicação.
+ */
+export async function createDirectReel(input: {
+  accountId: string;
+  containerId: string;
+  caption: string | null;
+  scheduledAt: Date | null;
+  fileName: string | null;
+  trigger?: NewPost["trigger"];
+}): Promise<{ id: string; scheduledAt: string }> {
+  const when = input.scheduledAt ?? new Date();
+  const delta = when.getTime() - Date.now();
+  if (Number.isNaN(delta)) throw new Error("Data inválida.");
+  if (delta < -5 * 60_000) throw new Error("A data já passou.");
+  if (delta > DIRECT_UPLOAD_MAX_AHEAD_MS) {
+    throw new Error("O vídeo enviado direto para a Meta vale 24 horas: agende para as próximas 20 horas.");
+  }
+  // Reaproveita as regras do fluxo (palavras, mensagem, link, portão).
+  const problem = input.trigger
+    ? validatePost({
+        accountId: input.accountId,
+        kind: "REELS",
+        caption: input.caption,
+        media: [{ url: "https://direto.meta/video.mp4", type: "video" }],
+        scheduledAt: when,
+        trigger: input.trigger,
+      })
+    : (input.caption?.length ?? 0) > 2200
+      ? "A legenda pode ter até 2.200 caracteres."
+      : null;
+  if (problem) throw new Error(problem);
+
+  const scheduledAt = when.toISOString();
+  const { data, error } = await db()
+    .from("scheduled_posts")
+    .insert({
+      account_id: input.accountId,
+      kind: "REELS",
+      caption: input.caption?.trim() || null,
+      media: [{ path: null, url: "", type: "video", mime: "video/mp4", direct: true, name: input.fileName }],
+      scheduled_at: scheduledAt,
+      container_id: input.containerId,
+      trigger: buildTrigger(input.trigger),
+    })
+    .select("id")
+    .single<{ id: string }>();
+  if (error || !data) throw new Error(`Supabase: ${error?.message ?? "sem resposta"}`);
+  return { id: data.id, scheduledAt };
+}
+
+/** Endereço assinado para o navegador mandar um arquivo (até 50 MB) direto para o nosso armazenamento. */
+export async function createUploadTarget(mime: string, size: number): Promise<{ uploadUrl: string; publicUrl: string }> {
+  const ext = MIME_EXT[mime];
+  if (!ext) throw new Error("Formato não aceito. Use imagem JPEG ou vídeo MP4/MOV.");
+  if (size <= 0 || size > MAX_BYTES) throw new Error("O arquivo passa de 50 MB.");
+  const path = `painel/${new Date().toISOString().slice(0, 10)}/${randomBytes(16).toString("hex")}.${ext}`;
+  const { data, error } = await db().storage.from("posts").createSignedUploadUrl(path);
+  if (error || !data) throw new Error(`Armazenamento: ${error?.message ?? "sem resposta"}`);
+  return { uploadUrl: data.signedUrl, publicUrl: db().storage.from("posts").getPublicUrl(path).data.publicUrl };
 }

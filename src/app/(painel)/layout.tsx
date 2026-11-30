@@ -1,6 +1,7 @@
 import { Suspense, type ReactNode } from "react";
 import { getSession } from "@/lib/session";
 import { db } from "@/lib/db";
+import { TimezoneSync } from "./timezone-sync";
 import { Sidebar, SidebarSkeleton, type SidebarProfile } from "./sidebar";
 
 export default function PanelLayout({ children }: { children: ReactNode }) {
@@ -20,15 +21,22 @@ export default function PanelLayout({ children }: { children: ReactNode }) {
 async function SidebarWithProfile() {
   const session = await getSession();
   let profile: SidebarProfile = null;
+  let timezone: string | null = null;
   if (session) {
     const { data } = await db()
       .from("accounts")
-      .select("username, profile_picture_url")
+      .select("username, profile_picture_url, timezone")
       .neq("status", "expired")
       .order("connected_at", { ascending: true })
       .limit(1)
-      .maybeSingle<{ username: string; profile_picture_url: string | null }>();
+      .maybeSingle<{ username: string; profile_picture_url: string | null; timezone: string | null }>();
+    timezone = data?.timezone ?? null;
     profile = { email: session.email, username: data?.username ?? null, pictureUrl: data?.profile_picture_url ?? null };
   }
-  return <Sidebar profile={profile} />;
+  return (
+    <>
+      <Sidebar profile={profile} />
+      {timezone && <TimezoneSync saved={timezone} />}
+    </>
+  );
 }

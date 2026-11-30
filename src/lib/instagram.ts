@@ -414,6 +414,35 @@ export async function createMediaContainer(
   return String(json.id);
 }
 
+/**
+ * Envio direto para a Meta ("upload retomável"): manda um pedaço do vídeo para o container, sem link público.
+ * `offset` é onde o pedaço começa e `fileSize` o tamanho total. Devolve true quando o arquivo chegou inteiro.
+ */
+export async function uploadContainerChunk(
+  token: string,
+  containerId: string,
+  chunk: ArrayBuffer | Uint8Array,
+  offset: number,
+  fileSize: number,
+): Promise<{ complete: boolean }> {
+  const res = await fetch(`https://rupload.facebook.com/ig-api-upload/${env.graphVersion}/${containerId}`, {
+    method: "POST",
+    headers: {
+      Authorization: `OAuth ${token}`,
+      offset: String(offset),
+      file_size: String(fileSize),
+      "Content-Type": "application/octet-stream",
+    },
+    body: chunk as BodyInit,
+    cache: "no-store",
+  });
+  // 206 = pedaço recebido, falta o resto; 200 = arquivo completo.
+  if (res.status === 206) return { complete: false };
+  const text = await res.text();
+  if (!res.ok) throw new InstagramApiError(`Envio do vídeo para a Meta falhou (${res.status}): ${text.slice(0, 200)}`, res.status);
+  return { complete: true };
+}
+
 /** Andamento do container: FINISHED, IN_PROGRESS, ERROR, EXPIRED ou PUBLISHED. */
 export async function getContainerStatus(token: string, containerId: string) {
   const json = await graphGet(containerId, token, { fields: "status_code,status" });

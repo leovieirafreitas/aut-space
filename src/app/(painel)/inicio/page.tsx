@@ -3,6 +3,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import { Icon, type IconName } from "@/components/icons";
 import { requireSession } from "@/lib/auth";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { db } from "@/lib/db";
 import { formatAgo } from "@/lib/format";
 import { loadHome, type ActivityItem } from "@/lib/home";
@@ -38,6 +39,7 @@ function Skeleton() {
 
 async function Content() {
   const session = await requireSession();
+  await applyAccountTimeZone();
   const [home, week, account] = await Promise.all([
     loadHome(),
     getStoredDashboard(7),

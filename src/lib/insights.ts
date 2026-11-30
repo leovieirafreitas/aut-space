@@ -1,5 +1,6 @@
 import "server-only";
 import { db } from "./db";
+import { getAccountTimeZone } from "./timezone";
 import { decryptSecret } from "./crypto";
 import { graphGet, listMediaPage, type InstagramMedia } from "./instagram";
 
@@ -205,8 +206,8 @@ async function postStats(token: string, m: InstagramMedia): Promise<PostStats> {
 }
 
 /** Média de interações (curtidas + comentários) por dia da semana, nos posts recentes. */
-function weekdayBuckets(media: InstagramMedia[]): WeekdayBucket[] {
-  const fmt = new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: "America/Sao_Paulo" });
+function weekdayBuckets(media: InstagramMedia[], tz: string): WeekdayBucket[] {
+  const fmt = new Intl.DateTimeFormat("en-US", { weekday: "short", timeZone: tz });
   const order = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const sums = order.map((_, weekday) => ({ weekday, posts: 0, total: 0 }));
   for (const m of media) {
@@ -342,7 +343,7 @@ async function fetchDashboard(account: AccountRow, period: Period): Promise<Dash
     reachDaily,
     followerDaily,
     posts,
-    weekdays: weekdayBuckets(page.media),
+    weekdays: weekdayBuckets(page.media, await getAccountTimeZone()),
     funnel,
     errors,
   };

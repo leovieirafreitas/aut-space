@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 import { Icon } from "@/components/icons";
 import { Notice } from "@/components/notice";
 import { requireSession } from "@/lib/auth";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { getAutomation, listGates, listRuns, type Gate, type Run } from "@/lib/automations";
 import { renderTemplate } from "@/lib/matching";
 import { getTemplate } from "@/lib/templates";
@@ -30,6 +31,7 @@ async function Content({
   searchParams: PageProps<"/fluxos/[id]">["searchParams"];
 }) {
   await requireSession();
+  await applyAccountTimeZone();
   const [{ id }, query] = await Promise.all([params, searchParams]);
   if (!/^[0-9a-f-]{36}$/i.test(id)) notFound();
   const automation = await getAutomation(id);

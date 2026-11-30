@@ -5,6 +5,7 @@ import { Icon } from "@/components/icons";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { getSession } from "@/lib/session";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { listAccounts, type Account } from "@/lib/accounts";
 import { INSTAGRAM_PERMISSIONS, type InstagramPermission } from "@/lib/instagram";
 import { daysUntil, formatCount, formatDate } from "@/lib/format";
@@ -48,6 +49,7 @@ export default function AccountsPage(props: PageProps<"/contas">) {
 async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["searchParams"] }) {
   const session = await getSession();
   if (!session) redirect("/entrar");
+  await applyAccountTimeZone();
 
   const { conectada, erro } = await searchParams;
   const connectError = typeof erro === "string" ? CONNECT_ERRORS[erro] : undefined;

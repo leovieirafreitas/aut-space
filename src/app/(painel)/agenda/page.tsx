@@ -7,6 +7,7 @@ import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { listScheduledPosts, type ScheduledPost } from "@/lib/agenda";
 import { requireSession } from "@/lib/auth";
+import { applyAccountTimeZone } from "@/lib/timezone";
 import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
 import { cancelPostAction } from "./actions";
@@ -25,7 +26,16 @@ const STATUS: Record<ScheduledPost["status"], { label: string; tone: string }> =
 export default function SchedulePage(props: PageProps<"/agenda">) {
   return (
     <>
-      <PageHeader title="Agenda" description="Fotos, carrosséis, Reels e stories publicados sozinhos na hora marcada." />
+      <PageHeader
+        title="Agenda"
+        description="Fotos, carrosséis, Reels e stories publicados sozinhos na hora marcada."
+        actions={
+          <Link href="/agenda/novo" className="btn btn-solid">
+            <Icon name="plus" />
+            Novo post
+          </Link>
+        }
+      />
       <Suspense fallback={<div className="card h-[260px] animate-pulse" />}>
         <Content searchParams={props.searchParams} />
       </Suspense>
@@ -35,6 +45,8 @@ export default function SchedulePage(props: PageProps<"/agenda">) {
 
 async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["searchParams"] }) {
   await requireSession();
+  const tz = await applyAccountTimeZone();
+  const tzLabel = `horário de ${tz.split("/").pop()!.replace(/_/g, " ")}`;
   const [params, account] = await Promise.all([
     searchParams,
     db()
@@ -62,13 +74,11 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
         </Notice>
       )}
 
-      <Notice tone="info" icon="layers">
-        Por enquanto os posts são agendados pelo Claude, com o conector do Aut Space (peça, por exemplo, “agenda este Reel para
-        amanhã às 18h”). Criar o post direto por esta tela chega em seguida.{" "}
-        <Link href="/integracoes" className="underline">
-          Ver Integrações
-        </Link>
-      </Notice>
+      {params.criado === "1" && (
+        <Notice tone="ok" icon="check">
+          Post salvo. Ele sai sozinho na hora marcada (se era para agora, em instantes).
+        </Notice>
+      )}
 
       <section className="card overflow-hidden">
         <h2 className="section-title border-b border-line px-5 py-3.5">
@@ -78,30 +88,34 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
           <div className="grid place-items-center gap-2 px-6 py-12 text-center">
             <Icon name="cal" className="size-7 text-fg-3" />
             <p className="font-medium">Nenhum post agendado</p>
+            <p className="text-[13.5px] text-fg-3">Crie por aqui ou peça ao Claude pelo conector.</p>
+            <Link href="/agenda/novo" className="btn btn-solid mt-2">
+              Novo post
+            </Link>
           </div>
         ) : (
-          <PostTable posts={upcoming} />
+          <PostTable posts={upcoming} tzLabel={tzLabel} />
         )}
       </section>
 
       {history.length > 0 && (
         <section className="card overflow-hidden">
           <h2 className="section-title border-b border-line px-5 py-3.5">Histórico</h2>
-          <PostTable posts={history} />
+          <PostTable posts={history} tzLabel={tzLabel} />
         </section>
       )}
     </div>
   );
 }
 
-function PostTable({ posts }: { posts: ScheduledPost[] }) {
+function PostTable({ posts, tzLabel }: { posts: ScheduledPost[]; tzLabel: string }) {
   return (
     <div className="overflow-x-auto">
       <table className="table">
         <thead>
           <tr>
             <th>Post</th>
-            <th>Quando</th>
+            <th>Quando ({tzLabel})</th>
             <th>Fluxo</th>
             <th>Status</th>
             <th className="text-right">Ações</th>
