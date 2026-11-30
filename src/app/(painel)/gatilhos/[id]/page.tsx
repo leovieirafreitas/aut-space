@@ -3,9 +3,9 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Icon } from "@/components/icons";
-import { Notice, TestModeNotice } from "@/components/notice";
-import { requireSession } from "@/lib/session";
-import { getAutomation, listRuns, type Run } from "@/lib/automations";
+import { Notice } from "@/components/notice";
+import { requireSession } from "@/lib/auth";
+import { getAutomation, listGates, listRuns, type Gate, type Run } from "@/lib/automations";
 import { renderTemplate } from "@/lib/matching";
 import { getTemplate } from "@/lib/templates";
 import { formatDateTime } from "@/lib/format";
@@ -40,7 +40,8 @@ async function Content({
   if (!/^[0-9a-f-]{36}$/i.test(id)) notFound();
   const automation = await getAutomation(id);
   if (!automation) notFound();
-  const runs = await listRuns(id);
+  const isGate = automation.template === "follow_gate" || automation.template === "gift_followers";
+  const [runs, gates] = await Promise.all([listRuns(id), isGate ? listGates(id) : Promise.resolve([] as Gate[])]);
 
   const sent = runs.filter((r) => r.dmStatus === "sent").length;
   const failed = runs.filter((r) => r.dmStatus === "failed").length;
@@ -125,8 +126,9 @@ async function Content({
             Última leitura com erro: {automation.lastError}
           </Notice>
         )}
-        <TestModeNotice />
       </div>
+
+      {isGate && <GateSection gates={gates} />}
 
       <div className="mt-8 grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
         <section className="card">
@@ -167,11 +169,30 @@ async function Content({
               </dd>
             </div>
             <div>
-              <dt className="field-label">Direct (exemplo para @ana.silva)</dt>
-              <dd className="rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 whitespace-pre-wrap">
+              <dt className="field-label">{isGate ? "Link (para quem segue)" : "Direct (exemplo para @ana.silva)"}</dt>
+              <dd className="rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
                 {renderTemplate(automation.dmText, example)}
               </dd>
             </div>
+            {isGate && automation.gateText && (
+              <div>
+                <dt className="field-label">Portão: quem não segue recebe</dt>
+                <dd className="rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                  {renderTemplate(automation.gateText, example)}
+                  <span className="mt-2 block w-fit rounded-full border border-info/40 px-3 py-1 text-[12px] text-info">
+                    Já segui ✅
+                  </span>
+                </dd>
+              </div>
+            )}
+            {isGate && automation.nudgeText && (
+              <div>
+                <dt className="field-label">Portão: lembrete</dt>
+                <dd className="rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                  {renderTemplate(automation.nudgeText, example)}
+                </dd>
+              </div>
+            )}
             <div>
               <dt className="field-label">Resposta pública</dt>
               <dd className="text-fg-2">
@@ -201,6 +222,7 @@ const DM_LABELS: Record<string, { label: string; tone: string }> = {
   pending: { label: "enviando…", tone: "" },
   skipped_duplicate: { label: "já recebeu antes", tone: "" },
   skipped_old: { label: "fora dos 7 dias", tone: "" },
+  gated: { label: "pediu para seguir", tone: "border-info/30 text-info" },
 };
 
 function RunRow({ run }: { run: Run }) {
@@ -226,5 +248,52 @@ function RunRow({ run }: { run: Run }) {
         {run.replyStatus === "failed" && <span className="pill border-err/30 text-err">resposta falhou</span>}
       </div>
     </li>
+  );
+}
+
+const GATE_LABELS: Record<Gate["status"], { label: string; tone: string }> = {
+  waiting_reply: { label: "esperando tocar no botão", tone: "" },
+  waiting_follow: { label: "tocou, ainda não segue", tone: "border-warn/30 text-warn" },
+  delivered: { label: "seguiu · link liberado", tone: "border-ok/30 text-ok" },
+  expired: { label: "não seguiu em 7 dias", tone: "" },
+};
+
+function GateSection({ gates }: { gates: Gate[] }) {
+  const count = (status: Gate["status"]) => gates.filter((g) => g.status === status).length;
+  return (
+    <section className="card mt-8">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+        <h2 className="font-sans text-[15px] font-medium">Portão de seguidor</h2>
+        <span className="font-mono text-[11px] text-fg-3">
+          {count("waiting_reply")} esperando · {count("waiting_follow")} ainda não segue · {count("delivered")} liberado(s)
+        </span>
+      </div>
+      {gates.length === 0 ? (
+        <p className="px-5 py-8 text-center text-sm text-fg-3">
+          Ninguém no portão ainda. Quem comentar sem seguir aparece aqui até seguir e receber o link.
+        </p>
+      ) : (
+        <ul className="divide-y divide-line">
+          {gates.map((gate) => {
+            const label = GATE_LABELS[gate.status];
+            return (
+              <li key={gate.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium">@{gate.commenterUsername ?? "desconhecido"}</p>
+                  <p className="font-mono text-[11px] text-fg-3">
+                    entrou em {formatDateTime(gate.createdAt)}
+                    {gate.lastUserMessageAt ? ` · respondeu em ${formatDateTime(gate.lastUserMessageAt)}` : ""}
+                    {gate.checks > 0 ? ` · ${gate.checks} conferência(s)` : ""}
+                    {gate.deliveredAt ? ` · link em ${formatDateTime(gate.deliveredAt)}` : ""}
+                  </p>
+                  {gate.lastError && <p className="mt-1 text-xs break-words text-err">{gate.lastError}</p>}
+                </div>
+                <span className={`pill ${label.tone}`}>{label.label}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
   );
 }

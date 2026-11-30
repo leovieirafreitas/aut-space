@@ -262,19 +262,97 @@ export async function listComments(
   };
 }
 
+/** Botões de resposta rápida (a Meta aceita até 13, com até 20 caracteres cada). */
+function quickReplies(titles?: string[]) {
+  return titles?.length
+    ? { quick_replies: titles.slice(0, 13).map((title) => ({ content_type: "text", title: title.slice(0, 20), payload: title })) }
+    : {};
+}
+
 /**
  * Resposta privada: manda um direct para quem comentou.
  * Regras da Meta: uma por comentário, até 7 dias depois do comentário, 750 por hora por conta.
+ * `buttons` vira resposta rápida; quem chama trata o caso de a Meta não aceitar.
  */
-export async function sendPrivateReply(token: string, igUserId: string, commentId: string, text: string) {
+export async function sendPrivateReply(
+  token: string,
+  igUserId: string,
+  commentId: string,
+  text: string,
+  buttons?: string[],
+) {
   const json = await graphPost(`${igUserId}/messages`, token, {
     recipient: { comment_id: commentId },
-    message: { text },
+    message: { text, ...quickReplies(buttons) },
   });
   return {
     recipientId: json.recipient_id != null ? String(json.recipient_id) : null,
     messageId: json.message_id != null ? String(json.message_id) : null,
   };
+}
+
+/**
+ * Direct comum para uma pessoa (pelo IGSID). Só vale dentro das 24h depois da última mensagem dela.
+ * Com `link`, manda um cartão com botão que abre o link; com `buttons`, respostas rápidas.
+ */
+export async function sendMessage(
+  token: string,
+  igUserId: string,
+  recipientId: string,
+  text: string,
+  options: { buttons?: string[]; link?: { title: string; url: string } } = {},
+) {
+  const message = options.link
+    ? {
+        attachment: {
+          type: "template",
+          payload: {
+            template_type: "button",
+            text: text.slice(0, 640),
+            buttons: [{ type: "web_url", url: options.link.url, title: options.link.title.slice(0, 20) }],
+          },
+        },
+      }
+    : { text, ...quickReplies(options.buttons) };
+  const json = await graphPost(`${igUserId}/messages`, token, { recipient: { id: recipientId }, message });
+  return { messageId: json.message_id != null ? String(json.message_id) : null };
+}
+
+/** A pessoa (IGSID) segue a conta? null quando a Meta não informa. */
+export async function getFollowStatus(token: string, igsid: string): Promise<boolean | null> {
+  const json = await graphGet(igsid, token, { fields: "is_user_follow_business" });
+  return typeof json.is_user_follow_business === "boolean" ? json.is_user_follow_business : null;
+}
+
+export type ConversationSummary = {
+  id: string;
+  updatedTime: string | null;
+  participantIds: string[];
+  /** Mensagens mais recentes (da mais nova para a mais velha), só id, data e autor. */
+  messages: { id: string; createdTime: string; fromId: string | null }[];
+};
+
+/** Conversas mais recentes do direct da conta, com os participantes e as últimas mensagens. */
+export async function listRecentConversations(token: string, igUserId: string, limit = 50): Promise<ConversationSummary[]> {
+  const json = await graphGet(`${igUserId}/conversations`, token, {
+    platform: "instagram",
+    fields: "id,updated_time,participants,messages.limit(5){id,created_time,from}",
+    limit: String(limit),
+  });
+  return (Array.isArray(json.data) ? (json.data as Json[]) : []).map((c) => {
+    const participants = ((c.participants as Json | undefined)?.data ?? []) as Json[];
+    const messages = ((c.messages as Json | undefined)?.data ?? []) as Json[];
+    return {
+      id: String(c.id),
+      updatedTime: str(c.updated_time),
+      participantIds: participants.map((p) => String(p.id)),
+      messages: messages.map((m) => ({
+        id: String(m.id),
+        createdTime: str(m.created_time) ?? "",
+        fromId: (m.from as Json | undefined)?.id != null ? String((m.from as Json).id) : null,
+      })),
+    };
+  });
 }
 
 /** Resposta pública embaixo do comentário. */

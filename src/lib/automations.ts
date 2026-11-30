@@ -20,6 +20,8 @@ export type Automation = {
   dmText: string;
   linkUrl: string | null;
   publicReplyText: string | null;
+  gateText: string | null;
+  nudgeText: string | null;
   active: boolean;
   startsAt: Date;
   lastPolledAt: Date | null;
@@ -43,6 +45,8 @@ type AutomationRow = {
   dm_text: string;
   link_url: string | null;
   public_reply_text: string | null;
+  gate_text: string | null;
+  nudge_text: string | null;
   active: boolean;
   starts_at: string;
   last_polled_at: string | null;
@@ -52,7 +56,7 @@ type AutomationRow = {
 };
 
 const COLUMNS =
-  "id, account_id, name, template, media_id, media_permalink, media_caption, media_thumbnail_url, media_type, keywords, dm_text, link_url, public_reply_text, active, starts_at, last_polled_at, last_error, created_at, accounts(username)";
+  "id, account_id, name, template, media_id, media_permalink, media_caption, media_thumbnail_url, media_type, keywords, dm_text, link_url, public_reply_text, gate_text, nudge_text, active, starts_at, last_polled_at, last_error, created_at, accounts(username)";
 
 const toDate = (value: string | null) => (value ? new Date(value) : null);
 
@@ -72,6 +76,8 @@ function toAutomation(row: AutomationRow): Automation {
     dmText: row.dm_text,
     linkUrl: row.link_url,
     publicReplyText: row.public_reply_text,
+    gateText: row.gate_text,
+    nudgeText: row.nudge_text,
     active: row.active,
     startsAt: new Date(row.starts_at),
     lastPolledAt: toDate(row.last_polled_at),
@@ -159,6 +165,8 @@ export type NewAutomation = {
   dmText: string;
   linkUrl: string | null;
   publicReplyText: string | null;
+  gateText: string | null;
+  nudgeText: string | null;
 };
 
 /** Cria o gatilho já com os dados do post (miniatura, legenda, link) copiados da Meta. */
@@ -181,6 +189,8 @@ export async function createAutomation(input: NewAutomation): Promise<string> {
         dm_text: input.dmText,
         link_url: input.linkUrl,
         public_reply_text: input.publicReplyText,
+        gate_text: input.gateText,
+        nudge_text: input.nudgeText,
       })
       .select("id")
       .single<{ id: string }>(),
@@ -261,5 +271,40 @@ export async function listContacts(limit = 200): Promise<Contact[]> {
     dmSentCount: r.dm_sent_count,
     lastCommentText: r.last_comment_text,
     lastAutomationName: r.automations?.name ?? null,
+  }));
+}
+
+export type Gate = {
+  id: string;
+  commenterUsername: string | null;
+  status: "waiting_reply" | "waiting_follow" | "delivered" | "expired";
+  checks: number;
+  lastUserMessageAt: Date | null;
+  lastCheckedAt: Date | null;
+  deliveredAt: Date | null;
+  lastError: string | null;
+  createdAt: Date;
+};
+
+/** Pessoas no portão de seguidor de um gatilho. */
+export async function listGates(automationId: string, limit = 100): Promise<Gate[]> {
+  const rows = check(
+    await db()
+      .from("follow_gates")
+      .select("id, commenter_username, status, checks, last_user_message_at, last_checked_at, delivered_at, last_error, created_at")
+      .eq("automation_id", automationId)
+      .order("updated_at", { ascending: false })
+      .limit(limit),
+  );
+  return (rows ?? []).map((r) => ({
+    id: r.id,
+    commenterUsername: r.commenter_username,
+    status: r.status,
+    checks: r.checks,
+    lastUserMessageAt: toDate(r.last_user_message_at),
+    lastCheckedAt: toDate(r.last_checked_at),
+    deliveredAt: toDate(r.delivered_at),
+    lastError: r.last_error,
+    createdAt: new Date(r.created_at),
   }));
 }

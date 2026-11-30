@@ -29,11 +29,17 @@ export type Template = {
   /** Funciona hoje? Se não, explica o que falta. */
   available: boolean;
   blockedReason?: string;
+  /** Portão de seguidor: o link só sai para quem segue a conta. */
+  gate?: boolean;
   defaults?: {
     name: string;
     keywords: string;
     dmText: string;
     publicReply: string;
+    /** Portão: direct para quem ainda não segue (vai com o botão "Já segui ✅"). */
+    gateText?: string;
+    /** Portão: lembrete quando a pessoa toca no botão e ainda não segue. */
+    nudgeText?: string;
   };
 };
 
@@ -78,23 +84,44 @@ export const TEMPLATES: Template[] = [
     id: "follow_gate",
     title: "Link só para seguidores",
     description:
-      "Comentou, recebe um direct pedindo para responder. Quem já segue a conta recebe o link; quem não segue recebe o convite para seguir e tenta de novo.",
+      "Comentou e já segue: recebe o link. Não segue: recebe “me segue para liberar” com o botão “Já segui ✅”. Assim que seguir e tocar, o link é liberado.",
     goal: "Ganhar seguidores",
     trigger: "Comentário",
     icon: "lock",
     popular: true,
-    available: false,
-    blockedReason: NEEDS_REPLIES,
+    available: true,
+    gate: true,
+    defaults: {
+      name: "Link só para seguidores",
+      keywords: "QUERO, LINK",
+      dmText: "Prontinho, {{username}}! Obrigado por me seguir 💜 Aqui está o link 👇\n{{link}}",
+      publicReply: "Te chamei no direct, @{{username}}! 📩",
+      gateText:
+        "Oi {{username}}! Esse link é exclusivo para quem me segue 💜\n\nMe segue no perfil e depois toca em “Já segui ✅” aqui embaixo que eu libero na hora.",
+      nudgeText:
+        "Ainda não apareceu que você me segue 👀\n\nMe segue no perfil e toca em “Já segui ✅” de novo. Assim que seguir, o link chega aqui sozinho.",
+    },
   },
   {
     id: "gift_followers",
     title: "Brinde para seguidores",
-    description: "Ofereça um guia, e-book ou cupom só para quem segue a conta. Bom para transformar comentário em seguidor.",
+    description:
+      "Ofereça um guia, e-book ou cupom só para quem segue. Quem não segue recebe o convite com o botão “Já segui ✅” e ganha o brinde assim que seguir.",
     goal: "Ganhar seguidores",
     trigger: "Comentário",
     icon: "bolt",
-    available: false,
-    blockedReason: NEEDS_REPLIES,
+    available: true,
+    gate: true,
+    defaults: {
+      name: "Brinde para seguidores",
+      keywords: "EBOOK, BRINDE",
+      dmText: "Aqui está o seu presente, {{username}} 🎁 Obrigado por me seguir!\n{{link}}",
+      publicReply: "Seu presente está no direct, @{{username}}! 🎁",
+      gateText:
+        "Oi {{username}}! O presente é para quem me segue 🎁\n\nMe segue no perfil e toca em “Já segui ✅” que eu te mando na hora.",
+      nudgeText:
+        "Quase lá! Ainda não apareceu que você me segue 👀 Me segue no perfil e toca em “Já segui ✅” de novo para receber o presente.",
+    },
   },
   {
     id: "email_capture",

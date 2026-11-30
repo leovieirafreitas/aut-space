@@ -1,7 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
-import { requireSession } from "@/lib/session";
+import { requireSession } from "@/lib/auth";
 import { createAutomation, deleteAutomation, setAutomationActive } from "@/lib/automations";
 import { runAutomations } from "@/lib/engine";
 import { parseKeywords } from "@/lib/matching";
@@ -26,12 +26,17 @@ export async function createAutomationAction(_prev: FormState, formData: FormDat
   let dmText = text(formData, "dmText");
   const linkUrl = text(formData, "linkUrl") || null;
   const publicReplyText = formData.get("publicReplyEnabled") === "on" ? text(formData, "publicReplyText") : "";
+  const gateText = template.gate ? text(formData, "gateText") : "";
+  const nudgeText = template.gate ? text(formData, "nudgeText") : "";
 
   if (!name) return { error: "Dê um nome para o gatilho." };
   if (!mediaId) return { error: "Escolha o post que o gatilho vai vigiar." };
   if (keywords.length === 0) return { error: "Coloque pelo menos uma palavra-chave." };
   if (keywords.length > 20) return { error: "Use no máximo 20 palavras-chave." };
-  if (!dmText) return { error: "Escreva a mensagem do direct." };
+  if (!dmText) return { error: template.gate ? "Escreva a mensagem com o link (para quem já segue)." : "Escreva a mensagem do direct." };
+  if (template.gate && !gateText) return { error: "Escreva a mensagem para quem ainda não segue." };
+  if (template.gate && !nudgeText) return { error: "Escreva o lembrete para quem tocar no botão sem seguir." };
+  if (gateText.length > 1000 || nudgeText.length > 1000) return { error: "As mensagens do portão podem ter até 1000 caracteres." };
   if (linkUrl && !/^https?:\/\/\S+\.\S+/i.test(linkUrl)) return { error: "O link precisa começar com https://" };
   if (/\{\{\s*link\s*\}\}/i.test(dmText) && !linkUrl) return { error: "A mensagem usa {{link}}, mas o link está vazio." };
   // Se tem link e o texto não diz onde ele entra, vai no final.
@@ -56,6 +61,8 @@ export async function createAutomationAction(_prev: FormState, formData: FormDat
       dmText,
       linkUrl,
       publicReplyText: publicReplyText || null,
+      gateText: gateText || null,
+      nudgeText: nudgeText || null,
     });
   } catch (err) {
     return { error: `Não deu para criar o gatilho: ${err instanceof Error ? err.message : "erro desconhecido"}` };

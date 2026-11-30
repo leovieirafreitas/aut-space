@@ -1,7 +1,6 @@
 import "server-only";
 import { cookies } from "next/headers";
 import { connection } from "next/server";
-import { redirect } from "next/navigation";
 import { cookiesAreSecure } from "./env";
 import { safeEqual, sign } from "./crypto";
 
@@ -48,13 +47,6 @@ export async function getSession(): Promise<Session | null> {
   // A validade da sessão depende do relógio: só confere na hora da requisição, nunca no pré-render.
   await connection();
   return unsealSession(raw);
-}
-
-/** Para páginas e Server Actions do painel: sem sessão válida, volta para a entrada. */
-export async function requireSession(): Promise<Session> {
-  const session = await getSession();
-  if (!session) redirect("/");
-  return session;
 }
 
 export function sessionCookieOptions() {

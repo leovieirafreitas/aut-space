@@ -8,7 +8,11 @@ import { createAutomationAction, type FormState } from "../actions";
 import { MediaThumb } from "../media-thumb";
 
 type Props = {
-  template: { id: string; defaults: { name: string; keywords: string; dmText: string; publicReply: string } };
+  template: {
+    id: string;
+    gate: boolean;
+    defaults: { name: string; keywords: string; dmText: string; publicReply: string; gateText?: string; nudgeText?: string };
+  };
   account: { id: string; username: string };
   media: InstagramMedia[];
 };
@@ -25,6 +29,10 @@ export function NewAutomationForm({ template, account, media }: Props) {
   const [replyOn, setReplyOn] = useState(true);
   const [publicReply, setPublicReply] = useState(template.defaults.publicReply);
   const [testComment, setTestComment] = useState("");
+  const [gateText, setGateText] = useState(template.defaults.gateText ?? "");
+  const [nudgeText, setNudgeText] = useState(template.defaults.nudgeText ?? "");
+  // Prévia do portão: simular quem já segue ou quem ainda não segue.
+  const [simFollows, setSimFollows] = useState(false);
 
   const parsedKeywords = useMemo(() => parseKeywords(keywords), [keywords]);
   const exampleComment = testComment || `${parsedKeywords[0] ?? "QUERO"} por favor!`;
@@ -35,6 +43,7 @@ export function NewAutomationForm({ template, account, media }: Props) {
     vars,
   );
   const selected = media.find((m) => m.id === mediaId);
+  const gate = template.gate;
 
   return (
     <form action={formAction} className="mt-10 grid gap-8 lg:grid-cols-[minmax(0,1fr)_380px]">
@@ -99,7 +108,15 @@ export function NewAutomationForm({ template, account, media }: Props) {
           )}
         </Step>
 
-        <Step n={3} title="O direct" hint="Use {{username}} para o @ da pessoa e {{link}} onde o link deve aparecer.">
+        <Step
+          n={3}
+          title={gate ? "O link (para quem segue)" : "O direct"}
+          hint={
+            gate
+              ? "Sai para quem já segue, ou assim que a pessoa seguir. Use {{username}} e {{link}}."
+              : "Use {{username}} para o @ da pessoa e {{link}} onde o link deve aparecer."
+          }
+        >
           <label className="field-label" htmlFor="linkUrl">
             Link (opcional)
           </label>
@@ -128,7 +145,46 @@ export function NewAutomationForm({ template, account, media }: Props) {
           <p className="mt-1.5 text-right font-mono text-[11px] text-fg-3">{dmText.length}/1000</p>
         </Step>
 
-        <Step n={4} title="Resposta pública" hint="Aparece embaixo do comentário, para todo mundo ver que funciona.">
+        {gate && (
+          <Step
+            n={4}
+            title="O portão (para quem ainda não segue)"
+            hint="Essas mensagens vão com o botão “Já segui ✅”. Quando a pessoa toca, o Aut Space confere se ela segue: segue → recebe o link; não segue → recebe o lembrete com o botão de novo."
+          >
+            <label className="field-label" htmlFor="gateText">
+              Primeira mensagem
+            </label>
+            <textarea
+              id="gateText"
+              name="gateText"
+              value={gateText}
+              onChange={(e) => setGateText(e.target.value)}
+              rows={4}
+              maxLength={1000}
+              className="input min-h-[112px] py-3 leading-relaxed"
+              required
+            />
+            <label className="field-label mt-4" htmlFor="nudgeText">
+              Lembrete (tocou em “Já segui” sem seguir)
+            </label>
+            <textarea
+              id="nudgeText"
+              name="nudgeText"
+              value={nudgeText}
+              onChange={(e) => setNudgeText(e.target.value)}
+              rows={3}
+              maxLength={1000}
+              className="input min-h-[92px] py-3 leading-relaxed"
+              required
+            />
+            <p className="mt-2 text-sm text-fg-3">
+              Enquanto a conversa estiver aberta (24h depois da última mensagem da pessoa), o Aut Space confere a cada
+              minuto e manda o link sozinho assim que ela seguir.
+            </p>
+          </Step>
+        )}
+
+        <Step n={gate ? 5 : 4} title="Resposta pública" hint="Aparece embaixo do comentário, para todo mundo ver que funciona.">
           <label className="flex items-center gap-2.5 text-sm">
             <input
               type="checkbox"
@@ -150,7 +206,7 @@ export function NewAutomationForm({ template, account, media }: Props) {
           )}
         </Step>
 
-        <Step n={5} title="Nome do gatilho" hint="Só para você achar depois.">
+        <Step n={gate ? 6 : 5} title="Nome do gatilho" hint="Só para você achar depois.">
           <input name="name" value={name} onChange={(e) => setName(e.target.value)} className="input" required />
         </Step>
 
@@ -203,9 +259,38 @@ export function NewAutomationForm({ template, account, media }: Props) {
             )}
           </div>
           <div className="p-4">
-            <p className="font-mono text-[10.5px] tracking-[0.1em] text-fg-3 uppercase">Direct para @{EXAMPLE_USER}</p>
-            {matched ? (
-              <div className="mt-3 max-w-[92%] rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-fg">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-mono text-[10.5px] tracking-[0.1em] text-fg-3 uppercase">Direct para @{EXAMPLE_USER}</p>
+              {gate && (
+                <div className="flex rounded-lg border border-line p-0.5 font-mono text-[10.5px]" role="group" aria-label="Simular">
+                  {[
+                    { value: false, label: "não segue" },
+                    { value: true, label: "já segue" },
+                  ].map((option) => (
+                    <button
+                      key={option.label}
+                      type="button"
+                      onClick={() => setSimFollows(option.value)}
+                      aria-pressed={simFollows === option.value}
+                      className={`rounded-md px-2 py-1 ${simFollows === option.value ? "bg-white/10 text-fg" : "text-fg-3"}`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            {matched && gate && !simFollows ? (
+              <div className="mt-3 grid gap-2">
+                <Bubble>{renderTemplate(gateText, vars) || "…"}</Bubble>
+                <QuickReply />
+                <p className="text-right font-mono text-[10.5px] text-fg-3">ela toca em “Já segui ✅” sem seguir…</p>
+                <Bubble>{renderTemplate(nudgeText, vars) || "…"}</Bubble>
+                <QuickReply />
+                <p className="text-right font-mono text-[10.5px] text-ok">…segue e toca de novo → recebe o link</p>
+              </div>
+            ) : matched ? (
+              <div className="mt-3 max-w-[92%] rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-fg [overflow-wrap:anywhere]">
                 {dmPreview || "…"}
                 <span className="mt-2 block border-t border-line pt-2 font-mono text-[10.5px] text-fg-3">
                   + link do post (a Meta anexa sozinha)
@@ -233,5 +318,21 @@ function Step({ n, title, hint, children }: { n: number; title: string; hint?: s
       </div>
       <div className="pl-8">{children}</div>
     </section>
+  );
+}
+
+function Bubble({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="max-w-[92%] rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-fg [overflow-wrap:anywhere]">
+      {children}
+    </div>
+  );
+}
+
+function QuickReply() {
+  return (
+    <span className="ml-1 inline-flex w-fit items-center rounded-full border border-info/40 px-3 py-1.5 text-[13px] text-info">
+      Já segui ✅
+    </span>
   );
 }

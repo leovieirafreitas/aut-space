@@ -29,14 +29,3 @@ export function Notice({
     </div>
   );
 }
-
-/** Aviso fixo do modo de teste da Meta, mostrado nas telas de gatilhos. */
-export function TestModeNotice({ className = "" }: { className?: string }) {
-  return (
-    <Notice tone="warn" icon="alert" className={className}>
-      <strong className="font-medium text-fg">Modo de teste da Meta.</strong> Até a aprovação do app (etapa 2), a Meta só
-      entrega o direct automático para contas com função no app, como os testadores do Instagram. Para testar, comente
-      de uma conta testadora.
-    </Notice>
-  );
-}

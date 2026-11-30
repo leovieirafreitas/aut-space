@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
 import { Icon } from "@/components/icons";
-import { requireSession } from "@/lib/session";
+import { requireSession } from "@/lib/auth";
 import { listContacts } from "@/lib/automations";
 import { formatDateTime } from "@/lib/format";
 

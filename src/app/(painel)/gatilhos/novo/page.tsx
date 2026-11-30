@@ -2,8 +2,8 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Icon } from "@/components/icons";
-import { Notice, TestModeNotice } from "@/components/notice";
-import { requireSession } from "@/lib/session";
+import { Notice } from "@/components/notice";
+import { requireSession } from "@/lib/auth";
 import { listAccounts } from "@/lib/accounts";
 import { listAccountMedia } from "@/lib/automations";
 import { getTemplate, TEMPLATES, type Template } from "@/lib/templates";
@@ -81,7 +81,7 @@ async function Content({ searchParams }: { searchParams: PageProps<"/gatilhos/no
         </Notice>
       ) : (
         <NewAutomationForm
-          template={{ id: template.id, defaults: template.defaults! }}
+          template={{ id: template.id, gate: template.gate ?? false, defaults: template.defaults! }}
           account={{ id: account.id, username: account.username }}
           media={media}
         />
@@ -110,8 +110,6 @@ function TemplatePicker({ blocked }: { blocked: Template | null }) {
           <strong className="font-medium text-fg">{blocked.title}</strong> ainda não está disponível. {blocked.blockedReason}
         </Notice>
       )}
-
-      <TestModeNotice className="mt-8" />
 
       <h2 className="eyebrow mt-10 block">Prontos para usar</h2>
       <ul className="mt-4 grid gap-4 md:grid-cols-2 lg:grid-cols-3">

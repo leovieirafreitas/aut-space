@@ -2,8 +2,8 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Icon } from "@/components/icons";
-import { Notice, TestModeNotice } from "@/components/notice";
-import { requireSession } from "@/lib/session";
+import { Notice } from "@/components/notice";
+import { requireSession } from "@/lib/auth";
 import { listAutomations } from "@/lib/automations";
 import { getTemplate } from "@/lib/templates";
 import { formatDateTime } from "@/lib/format";
@@ -31,8 +31,6 @@ export default function AutomationsPage(props: PageProps<"/gatilhos">) {
         </Link>
       </div>
 
-      <TestModeNotice className="mt-10" />
-
       <Suspense fallback={<ListSkeleton />}>
         <AutomationList searchParams={props.searchParams} />
       </Suspense>
@@ -46,15 +44,15 @@ async function AutomationList({ searchParams }: { searchParams: PageProps<"/gati
   const automations = await listAutomations();
 
   return (
-    <>
+    <div className="mt-10">
       {excluido === "1" && (
-        <Notice tone="ok" icon="check" className="mt-4">
+        <Notice tone="ok" icon="check" className="mb-6">
           Gatilho excluído.
         </Notice>
       )}
 
       {automations.length === 0 ? (
-        <div className="card mt-6 grid place-items-center gap-3 px-6 py-16 text-center">
+        <div className="card grid place-items-center gap-3 px-6 py-16 text-center">
           <Icon name="bolt" className="size-8 text-fg-3" />
           <p className="text-fg">Nenhum gatilho ainda.</p>
           <p className="max-w-[44ch] text-sm text-fg-3">
@@ -65,7 +63,7 @@ async function AutomationList({ searchParams }: { searchParams: PageProps<"/gati
           </Link>
         </div>
       ) : (
-        <ul className="mt-6 grid gap-4 lg:grid-cols-2">
+        <ul className="grid gap-4 lg:grid-cols-2">
           {automations.map((a) => (
             <li key={a.id}>
               <Link href={`/gatilhos/${a.id}`} className="card flex h-full flex-col no-underline transition-colors hover:border-line-2">
@@ -107,7 +105,7 @@ async function AutomationList({ searchParams }: { searchParams: PageProps<"/gati
           ))}
         </ul>
       )}
-    </>
+    </div>
   );
 }
 
@@ -122,7 +120,7 @@ function Stat({ label, value, tone }: { label: string; value: number; tone?: "er
 
 function ListSkeleton() {
   return (
-    <ul className="mt-6 grid gap-4 lg:grid-cols-2" aria-busy="true" aria-label="Carregando gatilhos">
+    <ul className="mt-10 grid gap-4 lg:grid-cols-2" aria-busy="true" aria-label="Carregando gatilhos">
       {[0, 1].map((i) => (
         <li key={i} className="card h-[210px] animate-pulse bg-white/[0.02]" />
       ))}
