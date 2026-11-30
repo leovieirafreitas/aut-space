@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
 import { syncAccounts } from "@/lib/accounts";
+import { cleanupStorage } from "@/lib/agenda";
 import { refreshDashboards } from "@/lib/insights";
 
 export const maxDuration = 60;
@@ -38,7 +39,15 @@ export async function GET(request: NextRequest) {
       dados = err instanceof Error ? err.message : "falha";
       console.error("[cron] dados:", dados);
     }
-    return NextResponse.json({ ...report, dados });
+    // Faxina do armazenamento: apaga mídias de posts já resolvidos e sobras com mais de 24 h.
+    let faxina: number | string;
+    try {
+      faxina = await cleanupStorage();
+    } catch (err) {
+      faxina = err instanceof Error ? err.message : "falha";
+      console.error("[cron] faxina:", faxina);
+    }
+    return NextResponse.json({ ...report, dados, faxina });
   } catch (err) {
     console.error("[cron] erro:", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "falha ao conferir as contas" }, { status: 500 });

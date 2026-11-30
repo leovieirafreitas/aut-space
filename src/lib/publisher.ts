@@ -126,7 +126,10 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
           locked_until: null,
         })
         .eq("id", post.id);
-      if (giveUp) report.failed++;
+      if (giveUp) {
+        report.failed++;
+        await removePreviewFiles(post.media).catch(() => {});
+      }
       report.errors.push(`${post.id}: ${message}`);
     }
   }
@@ -253,13 +256,15 @@ async function continuePost(token: string, igUserId: string, post: PostRow): Pro
     last_error: null,
     ...(automationId ? { automation_id: automationId } : {}),
   });
-  // A prévia guardada no nosso armazenamento não é mais necessária: o vídeo está no Instagram.
+  // O que estava guardado no nosso armazenamento não é mais necessário: a mídia está no Instagram.
   await removePreviewFiles(post.media).catch(() => {});
   return "published";
 }
 
 async function fail(postId: string, message: string) {
-  await save(postId, { status: "failed", last_error: message });
+  const { data } = await save(postId, { status: "failed", last_error: message }).select("media");
+  // Falhou de vez: os arquivos guardados não servem mais.
+  for (const row of data ?? []) await removePreviewFiles(row.media).catch(() => {});
 }
 
 /** Liga o gatilho que veio com o post, já apontando para o post publicado. */

@@ -222,16 +222,62 @@ export async function listScheduledPosts(accountId: string, limit = 30): Promise
   return [...(pending.data ?? []), ...(done.data ?? [])].map(toPost);
 }
 
-/** Apaga do nosso armazenamento as cópias de prévia e a capa de um post (depois de publicado ou cancelado). */
+/** Caminho do arquivo dentro do nosso armazenamento, ou null se o endereço é de fora. */
+function storedPath(url: string | null | undefined): string | null {
+  if (!url || !url.includes(OUR_BUCKET)) return null;
+  const path = url.split(OUR_BUCKET)[1];
+  return path ? decodeURIComponent(path.split("?")[0]) : null;
+}
+
+/**
+ * Apaga do nosso armazenamento tudo o que um post guardou: o vídeo ou as fotos, as partes e a prévia.
+ * Só a capa (um JPEG pequeno) fica, para o histórico continuar com a miniatura.
+ */
 export async function removePreviewFiles(media: unknown) {
-  const paths: string[] = [];
-  for (const m of (Array.isArray(media) ? media : []) as { preview?: string[]; poster?: string | null }[]) {
-    for (const url of [...(m.preview ?? []), m.poster ?? ""]) {
-      const path = url.includes(OUR_BUCKET) ? url.split(OUR_BUCKET)[1] : null;
-      if (path) paths.push(decodeURIComponent(path));
+  const paths = new Set<string>();
+  for (const m of (Array.isArray(media) ? media : []) as { url?: string; preview?: string[] }[]) {
+    for (const url of [m.url, ...(m.preview ?? [])]) {
+      const path = storedPath(url);
+      if (path) paths.add(path);
     }
   }
-  if (paths.length > 0) await db().storage.from("posts").remove(paths);
+  if (paths.size > 0) await db().storage.from("posts").remove([...paths]);
+}
+
+/**
+ * Faxina diária: apaga arquivos com mais de 24 h que não pertencem a nenhum post ainda por sair
+ * (envios abandonados, posts que falharam, sobras). Capas de posts do histórico são mantidas.
+ */
+export async function cleanupStorage(maxAgeMs = 24 * 60 * 60 * 1000): Promise<number> {
+  const { data: posts } = await db().from("scheduled_posts").select("status, media").returns<{ status: string; media: unknown }[]>();
+  const keep = new Set<string>();
+  for (const post of posts ?? []) {
+    const pending = post.status === "scheduled" || post.status === "publishing";
+    for (const m of (Array.isArray(post.media) ? post.media : []) as { url?: string; preview?: string[]; poster?: string | null }[]) {
+      const urls = pending ? [m.url, m.poster, ...(m.preview ?? [])] : [m.poster];
+      for (const url of urls) {
+        const path = storedPath(url);
+        if (path) keep.add(path);
+      }
+    }
+  }
+  const cutoff = Date.now() - maxAgeMs;
+  let removed = 0;
+  for (const top of ["painel", "mcp"]) {
+    const { data: days } = await db().storage.from("posts").list(top, { limit: 1000 });
+    for (const day of days ?? []) {
+      const { data: files } = await db().storage.from("posts").list(`${top}/${day.name}`, { limit: 1000 });
+      const old = (files ?? [])
+        .filter((f) => new Date(f.created_at ?? 0).getTime() < cutoff)
+        .map((f) => `${top}/${day.name}/${f.name}`)
+        .filter((path) => !keep.has(path));
+      if (old.length > 0) {
+        await db().storage.from("posts").remove(old);
+        removed += old.length;
+      }
+    }
+  }
+  return removed;
 }
 
 /** Cancela um post que ainda não começou a ser publicado. Devolve false se já saiu (ou não existe). */

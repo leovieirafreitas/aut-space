@@ -131,6 +131,8 @@ function PostTable({ posts, tzLabel }: { posts: ScheduledPost[]; tzLabel: string
                     <PostPreview
                       kind={KIND[p.kind]}
                       caption={p.caption}
+                      pending={p.status === "scheduled" || p.status === "publishing"}
+                      permalink={p.permalink}
                       media={p.media.map((m) => ({ url: m.url, type: m.type, preview: m.preview ?? [], poster: m.poster ?? null }))}
                     />
                     <div className="min-w-0">

@@ -7,11 +7,24 @@ import { MediaThumb } from "@/components/media-thumb";
 export type PreviewItem = { url: string; type: "image" | "video"; preview: string[]; poster: string | null };
 
 /** Miniatura do post na Agenda: clicar abre a mídia para ver (ou assistir) antes de sair. */
-export function PostPreview({ media, caption, kind }: { media: PreviewItem[]; caption: string | null; kind: string }) {
+export function PostPreview({
+  media,
+  caption,
+  kind,
+  pending,
+  permalink,
+}: {
+  media: PreviewItem[];
+  caption: string | null;
+  kind: string;
+  /** Ainda vai sair? Depois de publicado ou cancelado a mídia é apagada do nosso armazenamento. */
+  pending: boolean;
+  permalink: string | null;
+}) {
   const [open, setOpen] = useState(false);
   const first = media[0];
-  const thumb = first?.poster ?? (first?.url || (first?.preview.length === 1 ? first.preview[0] : null));
-  const playable = media.some((m) => m.url || m.preview.length > 0);
+  const thumb = first?.poster ?? (pending ? first?.url || (first?.preview.length === 1 ? first.preview[0] : null) : null);
+  const playable = pending && media.some((m) => m.url || m.preview.length > 0);
 
   return (
     <>
@@ -22,7 +35,7 @@ export function PostPreview({ media, caption, kind }: { media: PreviewItem[]; ca
         aria-label={first?.type === "video" ? "Assistir o vídeo" : "Ver a mídia"}
       >
         <MediaThumb src={thumb} type={null} className="size-12" />
-        {first?.type === "video" && (
+        {first?.type === "video" && pending && (
           <span className="absolute inset-0 grid place-items-center rounded-lg bg-black/35 text-fg group-hover:bg-black/55">
             <Icon name="play" className="size-4" />
           </span>
@@ -39,12 +52,26 @@ export function PostPreview({ media, caption, kind }: { media: PreviewItem[]; ca
               </button>
             </div>
             <div className="grid gap-3 overflow-y-auto p-4">
-              {!playable ? (
-                <p className="py-8 text-center text-[13.5px] text-fg-3">
-                  Este vídeo foi direto para a Meta e não tem cópia de prévia guardada.
-                </p>
-              ) : (
+              {playable ? (
                 media.map((m, i) => <Item key={i} item={m} />)
+              ) : (
+                <div className="grid gap-3 py-4 text-center">
+                  {first?.poster && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={first.poster} alt="" className="mx-auto max-h-[46dvh] rounded-lg" />
+                  )}
+                  <p className="text-[13.5px] text-fg-3">
+                    {pending
+                      ? "Este post não tem cópia de prévia guardada."
+                      : "A mídia foi apagada do Aut Space depois que o post foi resolvido, para não ocupar espaço."}
+                  </p>
+                  {permalink && (
+                    <a href={permalink} target="_blank" rel="noreferrer" className="btn mx-auto">
+                      Ver no Instagram
+                      <Icon name="external" />
+                    </a>
+                  )}
+                </div>
               )}
               {caption && <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-fg-2">{caption}</p>}
             </div>
