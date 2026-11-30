@@ -22,7 +22,13 @@ export const NAV: NavGroup[] = [
   },
   { title: "Publicação", items: [{ label: "Agenda", href: "/agenda", icon: "cal", hint: "Posts agendados" }] },
   { title: "Análises", items: [{ label: "Dados", href: "/dados", icon: "chart" }] },
-  { title: "Conta", items: [{ label: "Contas", href: "/contas", icon: "instagram" }] },
+  {
+    title: "Conta",
+    items: [
+      { label: "Contas", href: "/contas", icon: "instagram" },
+      { label: "Integrações", href: "/integracoes", icon: "layers", hint: "Claude via MCP" },
+    ],
+  },
 ];
 
 export function Sidebar({ profile }: { profile: SidebarProfile }) {
