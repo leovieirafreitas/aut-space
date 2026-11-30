@@ -1,4 +1,5 @@
 import "server-only";
+import { randomBytes } from "node:crypto";
 import { db } from "./db";
 import { parseKeywords } from "./matching";
 import type { PostTrigger } from "./publisher";
@@ -56,6 +57,32 @@ function checkMediaUrl(raw: string): string | null {
   return null;
 }
 
+const MAX_BYTES = 50 * 1024 * 1024;
+const MIME_EXT: Record<string, string> = { "image/jpeg": "jpg", "video/mp4": "mp4", "video/quicktime": "mov" };
+
+/**
+ * Copia a mídia para o nosso armazenamento (bucket "posts"), para o post não depender de um endereço
+ * de fora que pode expirar até a hora de publicar. Se não der para copiar, devolve null e fica o original.
+ */
+export async function mirrorMedia(m: MediaInput): Promise<{ path: string; url: string; mime: string } | null> {
+  if (checkMediaUrl(m.url)) return null;
+  try {
+    const res = await fetch(m.url, { signal: AbortSignal.timeout(45_000) });
+    if (!res.ok) return null;
+    const declared = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const mime = MIME_EXT[declared] ? declared : m.type === "video" ? "video/mp4" : "image/jpeg";
+    if (Number(res.headers.get("content-length") ?? 0) > MAX_BYTES) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_BYTES) return null;
+    const path = `mcp/${new Date().toISOString().slice(0, 10)}/${randomBytes(16).toString("hex")}.${MIME_EXT[mime]}`;
+    const { error } = await db().storage.from("posts").upload(path, bytes, { contentType: mime, upsert: false });
+    if (error) return null;
+    return { path, url: db().storage.from("posts").getPublicUrl(path).data.publicUrl, mime };
+  } catch {
+    return null;
+  }
+}
+
 /** Confere as regras do Instagram e devolve o erro em português, ou null se está tudo certo. */
 export function validatePost(post: NewPost): string | null {
   const { kind, media } = post;
@@ -103,13 +130,21 @@ export async function createScheduledPost(post: NewPost): Promise<{ id: string; 
       }
     : null;
   const scheduledAt = (post.scheduledAt ?? new Date()).toISOString();
+  const media = await Promise.all(
+    post.media.map(async (m) => {
+      const copy = await mirrorMedia(m);
+      return copy
+        ? { path: copy.path, url: copy.url, type: m.type, mime: copy.mime, source: m.url }
+        : { path: null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg" };
+    }),
+  );
   const { data, error } = await db()
     .from("scheduled_posts")
     .insert({
       account_id: post.accountId,
       kind: post.kind,
       caption: post.caption?.trim() || null,
-      media: post.media.map((m) => ({ path: null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg" })),
+      media,
       scheduled_at: scheduledAt,
       trigger,
     })

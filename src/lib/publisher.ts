@@ -15,6 +15,8 @@ const LOCK_MS = 50 * 1000;
 const MAX_ATTEMPTS = 3;
 /** Se a Meta não terminar de processar em 30 minutos, desiste. */
 const PROCESSING_TIMEOUT = 30 * 60 * 1000;
+/** Com quanta antecedência a mídia é enviada para a Meta (o container dela vale 24 h). */
+const PREPARE_AHEAD = 20 * 60 * 60 * 1000;
 
 type MediaItem = { path: string; url: string; type: "image" | "video"; mime: string };
 
@@ -66,6 +68,35 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
   const { data, error } = await query.returns<PostRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
 
+  // Adiantados: posts das próximas 20 h que ainda não foram enviados para a Meta. Ela baixa e processa
+  // a mídia agora (o container vale 24 h), então o post sai na hora exata e não depende mais do link.
+  let early = db()
+    .from("scheduled_posts")
+    .select(
+      "id, account_id, kind, caption, media, share_to_feed, scheduled_at, status, children_ids, container_id, attempts, trigger, updated_at, accounts(ig_user_id, access_token_enc, status)",
+    )
+    .eq("status", "scheduled")
+    .gt("scheduled_at", now.toISOString())
+    .lte("scheduled_at", new Date(now.getTime() + PREPARE_AHEAD).toISOString())
+    .is("container_id", null)
+    .is("children_ids", null)
+    .order("scheduled_at", { ascending: true })
+    .limit(5);
+  if (options.postId) early = early.eq("id", options.postId);
+  const { data: earlyPosts } = await early.returns<PostRow[]>();
+  for (const post of earlyPosts ?? []) {
+    if (!post.accounts || post.accounts.status === "expired") continue;
+    if (!(await claim(post.id))) continue;
+    try {
+      await startPost(decryptSecret(post.accounts.access_token_enc), post.accounts.ig_user_id, post, true);
+      report.containers++;
+    } catch (err) {
+      // Não conta como tentativa: na hora marcada o caminho normal tenta de novo.
+      await save(post.id, { last_error: `Preparação: ${errorMessage(err)}` });
+      report.errors.push(`${post.id} (preparação): ${errorMessage(err)}`);
+    }
+  }
+
   for (const post of data ?? []) {
     if (!post.accounts || post.accounts.status === "expired") continue;
     if (!(await claim(post.id))) continue;
@@ -73,7 +104,10 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
     const token = decryptSecret(post.accounts.access_token_enc);
     const igUserId = post.accounts.ig_user_id;
     try {
-      const result = post.status === "scheduled" ? await startPost(token, igUserId, post) : await continuePost(token, igUserId, post);
+      // Já preparado antes da hora: só falta publicar.
+      const prepared = post.status === "scheduled" && Boolean(post.container_id || post.children_ids?.length);
+      const result =
+        post.status === "scheduled" && !prepared ? await startPost(token, igUserId, post) : await continuePost(token, igUserId, post);
       if (result === "container") report.containers++;
       if (result === "published") report.published++;
       if (result === "waiting") report.waiting++;
@@ -114,7 +148,9 @@ const save = (id: string, fields: Record<string, unknown>) =>
   db().from("scheduled_posts").update({ ...fields, locked_until: null }).eq("id", id);
 
 /** 1ª etapa: cria os containers na Meta. */
-async function startPost(token: string, igUserId: string, post: PostRow): Promise<"container"> {
+async function startPost(token: string, igUserId: string, post: PostRow, early = false): Promise<"container"> {
+  // Adiantado: guarda os containers mas o post continua "agendado" (ainda dá para cancelar).
+  const next = early ? { last_error: null } : { status: "publishing", attempts: post.attempts + 1, last_error: null };
   const caption = post.caption ?? "";
   const [first] = post.media;
 
@@ -131,7 +167,7 @@ async function startPost(token: string, igUserId: string, post: PostRow): Promis
         ),
       );
     }
-    await save(post.id, { status: "publishing", children_ids: children, attempts: post.attempts + 1, last_error: null });
+    await save(post.id, { ...next, children_ids: children });
     return "container";
   }
 
@@ -144,12 +180,22 @@ async function startPost(token: string, igUserId: string, post: PostRow): Promis
           : { media_type: "STORIES", image_url: first.url }
         : { image_url: first.url, caption };
   const containerId = await createMediaContainer(token, igUserId, params);
-  await save(post.id, { status: "publishing", container_id: containerId, attempts: post.attempts + 1, last_error: null });
+  await save(post.id, { ...next, container_id: containerId });
   return "container";
 }
 
 /** 2ª etapa: espera a Meta processar e publica. */
 async function continuePost(token: string, igUserId: string, post: PostRow): Promise<"container" | "published" | "waiting"> {
+  if (post.status === "scheduled") {
+    // Só segue se ainda estava agendado: se foi cancelado neste meio-tempo, não publica.
+    const { data: moved } = await db()
+      .from("scheduled_posts")
+      .update({ status: "publishing" })
+      .eq("id", post.id)
+      .eq("status", "scheduled")
+      .select("id");
+    if (!moved?.length) return "waiting";
+  }
   if (Date.now() - new Date(post.scheduled_at).getTime() > PROCESSING_TIMEOUT) {
     await fail(post.id, "A Meta não terminou de processar a mídia em 30 minutos.");
     return "waiting";
