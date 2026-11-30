@@ -239,22 +239,75 @@ async function automationFunnel(accountId: string, sinceIso: string): Promise<Fu
   return { matched, sent, gated, gateDelivered, failed, followups, newContacts };
 }
 
-export async function loadDashboard(period: Period): Promise<Dashboard | null> {
-  const { data: account } = await db()
+type AccountRow = {
+  id: string;
+  ig_user_id: string;
+  username: string;
+  followers_count: number | null;
+  access_token_enc: string;
+  status: string;
+};
+
+const ACCOUNT_COLUMNS = "id, ig_user_id, username, followers_count, access_token_enc, status";
+
+async function firstAccount(): Promise<AccountRow | null> {
+  const { data } = await db()
     .from("accounts")
-    .select("id, ig_user_id, username, followers_count, access_token_enc, status")
+    .select(ACCOUNT_COLUMNS)
     .neq("status", "expired")
     .order("connected_at", { ascending: true })
     .limit(1)
-    .maybeSingle<{
-      id: string;
-      ig_user_id: string;
-      username: string;
-      followers_count: number | null;
-      access_token_enc: string;
-      status: string;
-    }>();
+    .maybeSingle<AccountRow>();
+  return data ?? null;
+}
+
+export type StoredDashboard = Dashboard & { fetchedAt: string; ageMs: number };
+
+/** Lê os dados guardados (instantâneo). null quando ainda não foram buscados. */
+export async function getStoredDashboard(period: Period): Promise<StoredDashboard | null> {
+  const account = await firstAccount();
   if (!account) return null;
+  const { data } = await db()
+    .from("insights_snapshots")
+    .select("data, fetched_at")
+    .eq("account_id", account.id)
+    .eq("period", period)
+    .maybeSingle<{ data: Dashboard; fetched_at: string }>();
+  return data
+    ? { ...data.data, fetchedAt: data.fetched_at, ageMs: Date.now() - new Date(data.fetched_at).getTime() }
+    : null;
+}
+
+/** Busca na Meta os períodos de 7 e 30 dias e guarda no banco. Devolve quantas contas foram atualizadas. */
+export async function refreshDashboards(): Promise<number> {
+  const { data: accounts } = await db()
+    .from("accounts")
+    .select(ACCOUNT_COLUMNS)
+    .neq("status", "expired")
+    .returns<AccountRow[]>();
+  let done = 0;
+  for (const account of accounts ?? []) {
+    const [week, month] = await Promise.all([fetchDashboard(account, 7), fetchDashboard(account, 30)]);
+    const fetched_at = new Date().toISOString();
+    const { error } = await db()
+      .from("insights_snapshots")
+      .upsert([
+        { account_id: account.id, period: 7, data: week, fetched_at },
+        { account_id: account.id, period: 30, data: month, fetched_at },
+      ]);
+    if (error) throw new Error(`Supabase: ${error.message}`);
+    done++;
+  }
+  return done;
+}
+
+/** Busca direto na Meta, sem guardar (mais lento). */
+export async function loadDashboard(period: Period): Promise<Dashboard | null> {
+  const account = await firstAccount();
+  return account ? fetchDashboard(account, period) : null;
+}
+
+async function fetchDashboard(account: AccountRow, period: Period): Promise<Dashboard> {
 
   const token = decryptSecret(account.access_token_enc);
   const ig = account.ig_user_id;

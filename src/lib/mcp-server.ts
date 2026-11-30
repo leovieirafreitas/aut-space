@@ -15,7 +15,7 @@ import {
 } from "./automations";
 import { readFlowForm } from "./flow-input";
 import { TEMPLATES } from "./templates";
-import { loadDashboard } from "./insights";
+import { getStoredDashboard, loadDashboard } from "./insights";
 
 /*
   Servidor MCP do Aut Space. O Claude (ou outro cliente MCP) conversa com o sistema por estas ferramentas.
@@ -273,7 +273,7 @@ export const mcpHandler = createMcpHandler(
         inputSchema: z.object({ dias: z.union([z.literal(7), z.literal(30)]).optional() }),
       },
       async ({ dias }) => {
-        const data = await loadDashboard(dias ?? 7);
+        const data = (await getStoredDashboard(dias ?? 7)) ?? (await loadDashboard(dias ?? 7));
         if (!data) return fail("Nenhuma conta do Instagram conectada.");
         return json({
           ...data,

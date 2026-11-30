@@ -2,6 +2,9 @@ import { NextResponse, type NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
 import { syncAccounts } from "@/lib/accounts";
+import { refreshDashboards } from "@/lib/insights";
+
+export const maxDuration = 60;
 
 /**
  * Cron diário (vercel.json): confere cada token na Meta, marca os que não valem mais
@@ -27,7 +30,15 @@ export async function GET(request: NextRequest) {
     if (report.failed.length > 0 || report.expired.length > 0) {
       console.error("[cron] contas com problema:", { expired: report.expired, failed: report.failed });
     }
-    return NextResponse.json(report);
+    // Atualiza também os números da tela Dados, para abrir sempre com os dados do dia.
+    let dados: number | string;
+    try {
+      dados = await refreshDashboards();
+    } catch (err) {
+      dados = err instanceof Error ? err.message : "falha";
+      console.error("[cron] dados:", dados);
+    }
+    return NextResponse.json({ ...report, dados });
   } catch (err) {
     console.error("[cron] erro:", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "falha ao conferir as contas" }, { status: 500 });

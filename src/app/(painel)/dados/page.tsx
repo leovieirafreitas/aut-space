@@ -1,4 +1,5 @@
 import { Suspense } from "react";
+import { after } from "next/server";
 import Link from "next/link";
 import type { Metadata } from "next";
 import { Icon } from "@/components/icons";
@@ -7,8 +8,12 @@ import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { requireSession } from "@/lib/auth";
 import { formatDateTime } from "@/lib/format";
-import { loadDashboard, type AccountTotals, type Period, type PostStats } from "@/lib/insights";
+import { getStoredDashboard, refreshDashboards, type AccountTotals, type Period, type PostStats } from "@/lib/insights";
 import { DailyBars } from "./charts";
+import { RefreshButton } from "./refresh-button";
+
+/** Dados guardados há mais que isso são atualizados sozinhos, depois de mostrar a tela. */
+const STALE_MS = 6 * 60 * 60 * 1000;
 
 export const metadata: Metadata = { title: "Dados" };
 
@@ -58,18 +63,35 @@ async function Content({ searchParams }: { searchParams: PageProps<"/dados">["se
   const params = await searchParams;
   const period: Period = params.dias === "30" ? 30 : 7;
   const sort: SortKey = typeof params.ordem === "string" && params.ordem in SORTS ? (params.ordem as SortKey) : "interacoes";
-  const data = await loadDashboard(period);
+  const data = await getStoredDashboard(period);
 
   if (!data) {
     return (
       <div className="card grid place-items-center gap-2 px-6 py-14 text-center">
         <Icon name="chart" className="size-7 text-fg-3" />
-        <p className="font-medium">Nenhuma conta conectada</p>
-        <Link href="/contas" className="btn btn-solid mt-2">
-          Conectar Instagram
+        <p className="font-medium">Os dados ainda não foram buscados</p>
+        <p className="max-w-[46ch] text-[13.5px] text-fg-3">
+          A primeira busca na Meta leva alguns segundos. Depois disso a tela abre na hora e se atualiza sozinha.
+        </p>
+        <div className="mt-2">
+          <RefreshButton label="Buscar dados agora" />
+        </div>
+        <Link href="/contas" className="mt-1 text-[12.5px] text-fg-3 hover:text-fg">
+          Ainda não conectou o Instagram? Conectar
         </Link>
       </div>
     );
+  }
+
+  const age = data.ageMs;
+  if (age > STALE_MS) {
+    after(async () => {
+      try {
+        await refreshDashboards();
+      } catch (err) {
+        console.error("[dados] atualização automática:", err instanceof Error ? err.message : err);
+      }
+    });
   }
 
   const { current: c, previous: p } = data;
@@ -88,9 +110,12 @@ async function Content({ searchParams }: { searchParams: PageProps<"/dados">["se
           <PeriodTab href={hrefWith({ dias: "7" })} active={period === 7} label="Últimos 7 dias" />
           <PeriodTab href={hrefWith({ dias: "30" })} active={period === 30} label="Últimos 30 dias" />
         </div>
-        <p className="text-[12.5px] text-fg-3">
-          @{data.username} · comparado com os {period} dias anteriores
-        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <p className="text-[12.5px] text-fg-3">
+            @{data.username} · atualizado {sinceLabel(age)} · comparado com os {period} dias anteriores
+          </p>
+          <RefreshButton />
+        </div>
       </div>
 
       {data.errors.length > 0 && (
@@ -225,6 +250,16 @@ async function Content({ searchParams }: { searchParams: PageProps<"/dados">["se
       </section>
     </div>
   );
+}
+
+function sinceLabel(ms: number) {
+  const min = Math.floor(ms / 60_000);
+  if (min < 1) return "agora";
+  if (min < 60) return `há ${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `há ${h} h`;
+  const d = Math.floor(h / 24);
+  return `há ${d} ${d === 1 ? "dia" : "dias"}`;
 }
 
 function PeriodTab({ href, active, label }: { href: string; active: boolean; label: string }) {
