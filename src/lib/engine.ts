@@ -13,7 +13,7 @@ import {
 import { findKeyword, renderTemplate } from "./matching";
 
 /*
-  Motor dos gatilhos (Fase 1). Roda a cada minuto (pg_cron → /api/cron/run-automations):
+  Motor dos gatilhos (Fase 1). Roda a cada 10 segundos (pg_cron → /api/cron/run-automations):
   1. pega os gatilhos ativos e trava cada um para não rodar em dobro;
   2. lê os comentários novos do post (do mais novo para o mais velho, até onde já tinha lido);
   3. para cada comentário que bate com uma palavra-chave: "reserva" o comentário no banco
@@ -30,8 +30,10 @@ import { findKeyword, renderTemplate } from "./matching";
 const DAY = 24 * 60 * 60 * 1000;
 /** A Meta aceita resposta privada até 7 dias depois do comentário. */
 const PRIVATE_REPLY_WINDOW = 7 * DAY;
-/** 750 respostas privadas por hora por conta ≈ 12 por minuto. */
-const MAX_DMS_PER_ACCOUNT_PER_RUN = 12;
+/** A Meta aceita 750 respostas privadas por hora por conta: usamos no máximo 700 na última hora. */
+const MAX_PRIVATE_REPLIES_PER_HOUR = 700;
+/** Teto por rodada, para cada rodada de 10 s terminar rápido. */
+const MAX_DMS_PER_ACCOUNT_PER_RUN = 20;
 /** Releitura de segurança: volta 15 minutos antes da última leitura. */
 const OVERLAP_MS = 15 * 60 * 1000;
 /** No máximo 4 páginas (200 comentários) por gatilho a cada execução. */
@@ -125,7 +127,7 @@ export async function runAutomations(options: { automationId?: string } = {}): P
     try {
       if (!tokens.has(account.id)) tokens.set(account.id, decryptSecret(account.access_token_enc));
       const token = tokens.get(account.id)!;
-      if (!dmBudget.has(account.id)) dmBudget.set(account.id, MAX_DMS_PER_ACCOUNT_PER_RUN);
+      if (!dmBudget.has(account.id)) dmBudget.set(account.id, await privateReplyBudget(account.id));
 
       const pollStartedAt = new Date();
       const comments = await fetchNewComments(token, automation);
@@ -153,7 +155,7 @@ export async function runAutomations(options: { automationId?: string } = {}): P
         else if (outcome === "failed") report.failed++;
       }
 
-      // Se parou pelo limite por minuto, não avança a leitura: o resto sai na próxima execução.
+      // Se parou pelo limite, não avança a leitura: o resto sai na próxima execução.
       await db()
         .from("automations")
         .update({
@@ -475,8 +477,10 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
     }
 
     for (const gate of gates) {
+      // Trava a pessoa enquanto cuida dela: duas rodadas ao mesmo tempo nunca mandam a mesma mensagem.
+      if (!(await claimGate(gate.id))) continue;
       try {
-        const update: Record<string, unknown> = {};
+        const update: Record<string, unknown> = { locked_until: null };
         let lastMessageId = gate.last_user_message_id;
         let lastMessageAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
 
@@ -491,7 +495,7 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
 
         // Sem resposta dela ainda (ou janela de 24h fechada): a Meta não deixa mandar nada.
         if (!lastMessageId || now - lastMessageAt > MESSAGING_WINDOW) {
-          if (Object.keys(update).length) await db().from("follow_gates").update(update).eq("id", gate.id);
+          await db().from("follow_gates").update(update).eq("id", gate.id);
           continue;
         }
 
@@ -530,7 +534,7 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
         }
         await db().from("follow_gates").update(update).eq("id", gate.id);
       } catch (err) {
-        await db().from("follow_gates").update({ last_error: errorMessage(err) }).eq("id", gate.id);
+        await db().from("follow_gates").update({ last_error: errorMessage(err), locked_until: null }).eq("id", gate.id);
         report.errors.push({ automationId: gate.automation_id, error: `Portão @${gate.commenter_username}: ${errorMessage(err)}` });
       }
     }
@@ -554,4 +558,28 @@ async function deliverLink(
     }
   }
   return sendMessage(token, igUserId, recipientId, renderTemplate(template, vars));
+}
+
+async function claimGate(gateId: string): Promise<boolean> {
+  const now = new Date();
+  const { data, error } = await db()
+    .from("follow_gates")
+    .update({ locked_until: new Date(now.getTime() + 30_000).toISOString() })
+    .eq("id", gateId)
+    .or(`locked_until.is.null,locked_until.lt.${now.toISOString()}`)
+    .select("id");
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return (data ?? []).length > 0;
+}
+
+/** Quantas respostas privadas a conta ainda pode mandar agora (janela móvel de 1 hora). */
+async function privateReplyBudget(accountId: string): Promise<number> {
+  const { count, error } = await db()
+    .from("automation_runs")
+    .select("id", { count: "exact", head: true })
+    .eq("account_id", accountId)
+    .in("dm_status", ["sent", "gated", "failed"])
+    .gt("updated_at", new Date(Date.now() - 60 * 60 * 1000).toISOString());
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return Math.max(0, Math.min(MAX_DMS_PER_ACCOUNT_PER_RUN, MAX_PRIVATE_REPLIES_PER_HOUR - (count ?? 0)));
 }
