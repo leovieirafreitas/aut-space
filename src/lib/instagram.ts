@@ -455,8 +455,9 @@ export async function getUploadOffset(token: string, containerId: string): Promi
 
 /**
  * Manda para a Meta um vídeo que está guardado em partes no nosso armazenamento.
- * A Meta só junta pedaços que chegam pela MESMA conexão, então tudo sai daqui, de uma vez, em sequência:
- * antes de cada pedaço perguntamos quantos bytes ela já tem e continuamos dali (se a conexão mudar, recomeça do zero).
+ * A Meta só junta pedaços que chegam pela MESMA conexão, então tudo sai daqui, em sequência: pergunta uma vez
+ * quantos bytes ela já tem e segue dali, uma parte inteira por pedido (poucos pedidos: a Meta limita a 10 por segundo).
+ * `retryAfterMs` vem preenchido quando a Meta pede para esperar.
  */
 export async function forwardStoredVideo(
   token: string,
@@ -465,22 +466,17 @@ export async function forwardStoredVideo(
   partSize: number,
   fileSize: number,
   deadline: number,
-): Promise<{ complete: boolean; offset: number }> {
-  const CHUNK = 16 * 1024 * 1024;
-  let resets = 0;
+): Promise<{ complete: boolean; offset: number; retryAfterMs?: number }> {
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  let offset = await getUploadOffset(token, containerId);
   let failures = 0;
-  let last = -1;
-  for (;;) {
-    const offset = await getUploadOffset(token, containerId);
-    if (offset >= fileSize) return { complete: true, offset };
-    if (offset < last && ++resets > 3) throw new InstagramApiError("A Meta perdeu o envio várias vezes. Tente de novo.", 502);
-    last = offset;
+  while (offset < fileSize) {
     if (Date.now() > deadline) return { complete: false, offset };
 
-    // Lê do armazenamento só o trecho que falta (até 16 MB), sem passar do fim da parte.
+    // Lê do armazenamento o que falta da parte atual.
     const index = Math.floor(offset / partSize);
     const inPart = offset - index * partSize;
-    const length = Math.min(CHUNK, partSize - inPart, fileSize - offset);
+    const length = Math.min(partSize - inPart, fileSize - offset);
     const stored = await fetch(partUrls[index], { headers: { Range: `bytes=${inPart}-${inPart + length - 1}` }, cache: "no-store" });
     if (!stored.ok) throw new InstagramApiError(`Não deu para ler a parte ${index + 1} do vídeo guardado (${stored.status}).`, 502);
     const chunk = new Uint8Array(await stored.arrayBuffer());
@@ -489,17 +485,25 @@ export async function forwardStoredVideo(
     try {
       const sent = await uploadContainerChunk(token, containerId, chunk, offset, fileSize);
       if (sent.complete) return { complete: true, offset: fileSize };
+      offset += length;
+      failures = 0;
     } catch (err) {
-      if (!(err instanceof InstagramApiError)) throw err;
-      // 412 = a Meta espera outro ponto de início: a próxima volta pergunta de novo e acerta.
-      // Outros erros às vezes vêm mesmo com o pedaço aceito (visto no último pedaço): confere antes de desistir.
-      if (err.status !== 412) {
-        if ((await getUploadOffset(token, containerId)) >= fileSize) return { complete: true, offset: fileSize };
-        if (++failures > 2) throw err;
-      }
+      const status = err instanceof InstagramApiError ? err.status : 0;
+      // A Meta pediu para esperar (limite de pedidos): devolve o controle e quem chamou tenta depois.
+      if (status === 429) return { complete: false, offset, retryAfterMs: 60_000 };
+      if (++failures > 3) throw err instanceof InstagramApiError ? err : new InstagramApiError(`Conexão com a Meta caiu: ${describe(err)}`, 502);
+      await pause(1500 * failures);
+      // 412 (ponto de início errado), conexão caída ou erro com o pedaço aceito: pergunta de novo onde ela está.
+      offset = await getUploadOffset(token, containerId).catch(() => 0);
     }
   }
+  return { complete: true, offset: fileSize };
 }
+
+const describe = (err: unknown) => {
+  const cause = err instanceof Error && err.cause instanceof Error ? ` (${err.cause.message})` : "";
+  return `${err instanceof Error ? err.message : String(err)}${cause}`;
+};
 
 /** Andamento do container: FINISHED, IN_PROGRESS, ERROR, EXPIRED ou PUBLISHED. */
 export async function getContainerStatus(token: string, containerId: string) {

@@ -126,21 +126,29 @@ export function PostForm() {
     }
 
     setProgress({ label: "Entregando o vídeo para a Meta…", pct: 88 });
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0, errors = 0; ; attempt++) {
       const res = await fetch(`/api/agenda/forward/${started.containerId}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ parts, size: file.size, partSize: PREVIEW_PART }),
       }).catch(() => null);
-      const data = res ? ((await res.json().catch(() => null)) as { complete?: boolean; offset?: number; error?: string } | null) : null;
+      const data = res
+        ? ((await res.json().catch(() => null)) as { complete?: boolean; offset?: number; retryAfterMs?: number; error?: string } | null)
+        : null;
       if (res?.ok && data?.complete) break;
+      if (attempt >= 20) throw new Error(data?.error ?? "A entrega para a Meta não terminou. Tente de novo.");
       if (res?.ok && data) {
-        // Ainda não terminou (vídeo muito grande): continua de onde parou.
-        setProgress({ label: "Entregando o vídeo para a Meta…", pct: 88 + Math.round(((data.offset ?? 0) / file.size) * 10) });
-        if (attempt < 12) continue;
+        // Ainda não terminou: a Meta pediu para esperar, ou o vídeo é muito grande. Continua de onde parou.
+        const wait = data.retryAfterMs ?? 0;
+        setProgress({
+          label: wait ? "A Meta pediu para esperar 1 minuto. Continuando sozinho…" : "Entregando o vídeo para a Meta…",
+          pct: 88 + Math.round(((data.offset ?? 0) / file.size) * 10),
+        });
+        if (wait) await new Promise((r) => setTimeout(r, wait));
+        continue;
       }
-      if (attempt >= 2) throw new Error(data?.error ?? "A entrega para a Meta falhou. Tente de novo.");
-      await new Promise((r) => setTimeout(r, 2000));
+      if (++errors >= 4) throw new Error(data?.error ?? "A entrega para a Meta falhou. Tente de novo.");
+      await new Promise((r) => setTimeout(r, 5000 * errors));
     }
 
     const poster = await capturePoster(file).catch(() => null);

@@ -67,7 +67,8 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
     );
     return NextResponse.json(result);
   } catch (err) {
-    console.error("[agenda] envio para a Meta:", err instanceof Error ? err.message : err);
+    const cause = err instanceof Error && err.cause instanceof Error ? ` (${err.cause.message})` : "";
+    console.error("[agenda] envio para a Meta:", err instanceof Error ? err.message + cause : err);
     return NextResponse.json({ error: err instanceof Error ? err.message : "Falha no envio." }, { status: 502 });
   }
 }
