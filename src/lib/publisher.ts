@@ -1,0 +1,244 @@
+import "server-only";
+import { db } from "./db";
+import { decryptSecret } from "./crypto";
+import { createMediaContainer, getContainerStatus, getMedia, publishContainer } from "./instagram";
+
+/*
+  Publicador da Agenda (Fase 2). Roda junto com o motor, a cada 10 segundos.
+  A Meta publica em duas etapas:
+  1. cria um "container" a partir da URL pública da mídia (carrossel: um container por item e depois o do carrossel);
+  2. quando o container fica FINISHED (vídeo leva de segundos a minutos), publica com /media_publish.
+  Depois de publicado, liga o gatilho que veio junto com o post (se tiver).
+*/
+
+const LOCK_MS = 50 * 1000;
+const MAX_ATTEMPTS = 3;
+/** Se a Meta não terminar de processar em 30 minutos, desiste. */
+const PROCESSING_TIMEOUT = 30 * 60 * 1000;
+
+type MediaItem = { path: string; url: string; type: "image" | "video"; mime: string };
+
+export type PostTrigger = {
+  template: string;
+  keywords: string[];
+  dm_text: string;
+  link_url: string | null;
+  public_reply_text: string | null;
+  gate_text: string | null;
+  nudge_text: string | null;
+};
+
+type PostRow = {
+  id: string;
+  account_id: string;
+  kind: "IMAGE" | "CAROUSEL" | "REELS" | "STORIES";
+  caption: string | null;
+  media: MediaItem[];
+  share_to_feed: boolean;
+  scheduled_at: string;
+  status: string;
+  children_ids: string[] | null;
+  container_id: string | null;
+  attempts: number;
+  trigger: PostTrigger | null;
+  updated_at: string;
+  accounts: { ig_user_id: string; access_token_enc: string; status: string } | null;
+};
+
+export type PublisherReport = { due: number; containers: number; published: number; waiting: number; failed: number; errors: string[] };
+
+const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+export async function runPublisher(options: { postId?: string } = {}): Promise<PublisherReport> {
+  const report: PublisherReport = { due: 0, containers: 0, published: 0, waiting: 0, failed: 0, errors: [] };
+  const now = new Date();
+
+  let query = db()
+    .from("scheduled_posts")
+    .select(
+      "id, account_id, kind, caption, media, share_to_feed, scheduled_at, status, children_ids, container_id, attempts, trigger, updated_at, accounts(ig_user_id, access_token_enc, status)",
+    )
+    .in("status", ["scheduled", "publishing"])
+    .lte("scheduled_at", now.toISOString())
+    .order("scheduled_at", { ascending: true })
+    .limit(10);
+  if (options.postId) query = query.eq("id", options.postId);
+  const { data, error } = await query.returns<PostRow[]>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
+
+  for (const post of data ?? []) {
+    if (!post.accounts || post.accounts.status === "expired") continue;
+    if (!(await claim(post.id))) continue;
+    report.due++;
+    const token = decryptSecret(post.accounts.access_token_enc);
+    const igUserId = post.accounts.ig_user_id;
+    try {
+      const result = post.status === "scheduled" ? await startPost(token, igUserId, post) : await continuePost(token, igUserId, post);
+      if (result === "container") report.containers++;
+      if (result === "published") report.published++;
+      if (result === "waiting") report.waiting++;
+    } catch (err) {
+      const message = errorMessage(err);
+      const attempts = post.attempts + 1;
+      const giveUp = attempts >= MAX_ATTEMPTS;
+      await db()
+        .from("scheduled_posts")
+        .update({
+          // Erro na criação: tenta de novo nas próximas rodadas, até 3 vezes.
+          status: giveUp ? "failed" : post.status === "publishing" ? "publishing" : "scheduled",
+          attempts,
+          last_error: message,
+          locked_until: null,
+        })
+        .eq("id", post.id);
+      if (giveUp) report.failed++;
+      report.errors.push(`${post.id}: ${message}`);
+    }
+  }
+  return report;
+}
+
+async function claim(postId: string): Promise<boolean> {
+  const now = new Date();
+  const { data, error } = await db()
+    .from("scheduled_posts")
+    .update({ locked_until: new Date(now.getTime() + LOCK_MS).toISOString() })
+    .eq("id", postId)
+    .or(`locked_until.is.null,locked_until.lt.${now.toISOString()}`)
+    .select("id");
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return (data ?? []).length > 0;
+}
+
+const save = (id: string, fields: Record<string, unknown>) =>
+  db().from("scheduled_posts").update({ ...fields, locked_until: null }).eq("id", id);
+
+/** 1ª etapa: cria os containers na Meta. */
+async function startPost(token: string, igUserId: string, post: PostRow): Promise<"container"> {
+  const caption = post.caption ?? "";
+  const [first] = post.media;
+
+  if (post.kind === "CAROUSEL") {
+    const children: string[] = [];
+    for (const item of post.media) {
+      children.push(
+        await createMediaContainer(
+          token,
+          igUserId,
+          item.type === "video"
+            ? { is_carousel_item: true, media_type: "VIDEO", video_url: item.url }
+            : { is_carousel_item: true, image_url: item.url },
+        ),
+      );
+    }
+    await save(post.id, { status: "publishing", children_ids: children, attempts: post.attempts + 1, last_error: null });
+    return "container";
+  }
+
+  const params: Record<string, string | boolean> =
+    post.kind === "REELS"
+      ? { media_type: "REELS", video_url: first.url, caption, share_to_feed: post.share_to_feed }
+      : post.kind === "STORIES"
+        ? first.type === "video"
+          ? { media_type: "STORIES", video_url: first.url }
+          : { media_type: "STORIES", image_url: first.url }
+        : { image_url: first.url, caption };
+  const containerId = await createMediaContainer(token, igUserId, params);
+  await save(post.id, { status: "publishing", container_id: containerId, attempts: post.attempts + 1, last_error: null });
+  return "container";
+}
+
+/** 2ª etapa: espera a Meta processar e publica. */
+async function continuePost(token: string, igUserId: string, post: PostRow): Promise<"container" | "published" | "waiting"> {
+  if (Date.now() - new Date(post.scheduled_at).getTime() > PROCESSING_TIMEOUT) {
+    await fail(post.id, "A Meta não terminou de processar a mídia em 30 minutos.");
+    return "waiting";
+  }
+
+  // Carrossel: todos os itens prontos → cria o container do carrossel.
+  if (post.kind === "CAROUSEL" && !post.container_id) {
+    const statuses = await Promise.all((post.children_ids ?? []).map((id) => getContainerStatus(token, id)));
+    const broken = statuses.find((s) => s.code === "ERROR" || s.code === "EXPIRED");
+    if (broken) await fail(post.id, `Um item do carrossel falhou na Meta: ${broken.detail ?? broken.code}`);
+    if (broken) return "waiting";
+    if (statuses.some((s) => s.code !== "FINISHED")) {
+      await save(post.id, {});
+      return "waiting";
+    }
+    const containerId = await createMediaContainer(token, igUserId, {
+      media_type: "CAROUSEL",
+      children: (post.children_ids ?? []).join(","),
+      caption: post.caption ?? "",
+    });
+    await save(post.id, { container_id: containerId });
+    return "container";
+  }
+
+  if (!post.container_id) {
+    await fail(post.id, "Container perdido. Tente publicar de novo.");
+    return "waiting";
+  }
+
+  const status = await getContainerStatus(token, post.container_id);
+  if (status.code === "ERROR" || status.code === "EXPIRED") {
+    await fail(post.id, `A Meta recusou a mídia: ${status.detail ?? status.code}`);
+    return "waiting";
+  }
+  if (status.code !== "FINISHED") {
+    await save(post.id, {});
+    return "waiting";
+  }
+
+  const mediaId = await publishContainer(token, igUserId, post.container_id);
+  let permalink: string | null = null;
+  try {
+    permalink = (await getMedia(token, mediaId)).permalink;
+  } catch {
+    // o link do post é bônus
+  }
+  const publishedAt = new Date().toISOString();
+  const automationId = post.trigger ? await attachTrigger(post, mediaId, permalink, publishedAt) : null;
+  await save(post.id, {
+    status: "published",
+    published_media_id: mediaId,
+    permalink,
+    published_at: publishedAt,
+    last_error: null,
+    ...(automationId ? { automation_id: automationId } : {}),
+  });
+  return "published";
+}
+
+async function fail(postId: string, message: string) {
+  await save(postId, { status: "failed", last_error: message });
+}
+
+/** Liga o gatilho que veio com o post, já apontando para o post publicado. */
+async function attachTrigger(post: PostRow, mediaId: string, permalink: string | null, publishedAt: string) {
+  const t = post.trigger!;
+  const [first] = post.media;
+  const title = (post.caption ?? "").split("\n")[0].slice(0, 48).trim();
+  const { data, error } = await db()
+    .from("automations")
+    .insert({
+      account_id: post.account_id,
+      name: title ? `Agenda: ${title}` : "Agenda: post publicado",
+      template: t.template,
+      media_id: mediaId,
+      media_permalink: permalink,
+      media_caption: post.caption,
+      media_thumbnail_url: first?.url ?? null,
+      media_type: post.kind === "REELS" ? "VIDEO" : post.kind === "CAROUSEL" ? "CAROUSEL_ALBUM" : "IMAGE",
+      keywords: t.keywords,
+      dm_text: t.dm_text,
+      link_url: t.link_url,
+      public_reply_text: t.public_reply_text,
+      gate_text: t.gate_text,
+      nudge_text: t.nudge_text,
+      starts_at: publishedAt,
+    })
+    .select("id")
+    .single<{ id: string }>();
+  if (error) return null;
+  return data?.id ?? null;
+}

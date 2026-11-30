@@ -2,7 +2,15 @@
 
 import { redirect } from "next/navigation";
 import { requireSession } from "@/lib/auth";
-import { createAutomation, deleteAutomation, setAutomationActive } from "@/lib/automations";
+import {
+  createAutomation,
+  deleteAutomation,
+  getAutomation,
+  setAutomationActive,
+  setAutomationArchived,
+  updateAutomation,
+  type NewAutomation,
+} from "@/lib/automations";
 import { runAutomations } from "@/lib/engine";
 import { parseKeywords } from "@/lib/matching";
 import { getTemplate } from "@/lib/templates";
@@ -12,10 +20,8 @@ export type FormState = { error?: string };
 
 const text = (formData: FormData, key: string) => String(formData.get(key) ?? "").trim();
 
-/** Cria um gatilho a partir do formulário do modelo. */
-export async function createAutomationAction(_prev: FormState, formData: FormData): Promise<FormState> {
-  await requireSession();
-
+/** Lê e valida o formulário do fluxo. Devolve o fluxo pronto ou a mensagem de erro. */
+async function readFlowForm(formData: FormData): Promise<{ flow: NewAutomation } | { error: string }> {
   const template = getTemplate(text(formData, "template"));
   if (!template?.available) return { error: "Esse modelo ainda não está disponível." };
 
@@ -25,34 +31,31 @@ export async function createAutomationAction(_prev: FormState, formData: FormDat
   const keywords = parseKeywords(text(formData, "keywords"));
   let dmText = text(formData, "dmText");
   const linkUrl = text(formData, "linkUrl") || null;
-  const publicReplyText = formData.get("publicReplyEnabled") === "on" ? text(formData, "publicReplyText") : "";
+  const replyOn = formData.get("publicReplyEnabled") === "on";
+  const publicReplyText = replyOn ? text(formData, "publicReplyText") : "";
   const gateText = template.gate ? text(formData, "gateText") : "";
   const nudgeText = template.gate ? text(formData, "nudgeText") : "";
 
-  if (!name) return { error: "Dê um nome para o gatilho." };
-  if (!mediaId) return { error: "Escolha o post que o gatilho vai vigiar." };
+  if (!name) return { error: "Dê um nome para o fluxo." };
+  if (!mediaId) return { error: "Escolha o post ou Reel." };
   if (keywords.length === 0) return { error: "Coloque pelo menos uma palavra-chave." };
   if (keywords.length > 20) return { error: "Use no máximo 20 palavras-chave." };
   if (!dmText) return { error: template.gate ? "Escreva a mensagem com o link (para quem já segue)." : "Escreva a mensagem do direct." };
   if (template.gate && !gateText) return { error: "Escreva a mensagem para quem ainda não segue." };
   if (template.gate && !nudgeText) return { error: "Escreva o lembrete para quem tocar no botão sem seguir." };
-  if (gateText.length > 1000 || nudgeText.length > 1000) return { error: "As mensagens do portão podem ter até 1000 caracteres." };
+  if (gateText.length > 1000 || nudgeText.length > 1000) return { error: "As mensagens podem ter até 1000 caracteres." };
   if (linkUrl && !/^https?:\/\/\S+\.\S+/i.test(linkUrl)) return { error: "O link precisa começar com https://" };
   if (/\{\{\s*link\s*\}\}/i.test(dmText) && !linkUrl) return { error: "A mensagem usa {{link}}, mas o link está vazio." };
-  // Se tem link e o texto não diz onde ele entra, vai no final.
   if (linkUrl && !/\{\{\s*link\s*\}\}/i.test(dmText)) dmText = `${dmText}\n{{link}}`;
   if (dmText.length > 1000) return { error: "A mensagem do direct pode ter até 1000 caracteres." };
-  if (formData.get("publicReplyEnabled") === "on" && !publicReplyText) {
-    return { error: "Escreva a resposta pública ou desligue essa opção." };
-  }
+  if (replyOn && !publicReplyText) return { error: "Escreva a resposta pública ou desligue essa opção." };
   if (publicReplyText.length > 300) return { error: "A resposta pública pode ter até 300 caracteres." };
 
   const { data: account } = await db().from("accounts").select("id").eq("id", accountId).maybeSingle();
   if (!account) return { error: "Conta não encontrada. Recarregue a página." };
 
-  let id: string;
-  try {
-    id = await createAutomation({
+  return {
+    flow: {
       accountId,
       name,
       template: template.id,
@@ -63,22 +66,70 @@ export async function createAutomationAction(_prev: FormState, formData: FormDat
       publicReplyText: publicReplyText || null,
       gateText: gateText || null,
       nudgeText: nudgeText || null,
-    });
-  } catch (err) {
-    return { error: `Não deu para criar o gatilho: ${err instanceof Error ? err.message : "erro desconhecido"}` };
-  }
-
-  redirect(`/gatilhos/${id}?criado=1`);
+    },
+  };
 }
 
-export async function toggleAutomationAction(formData: FormData) {
+const failure = (err: unknown) => (err instanceof Error ? err.message : "erro desconhecido");
+
+export async function createFlowAction(_prev: FormState, formData: FormData): Promise<FormState> {
+  await requireSession();
+  const parsed = await readFlowForm(formData);
+  if ("error" in parsed) return parsed;
+  let id: string;
+  try {
+    id = await createAutomation(parsed.flow);
+  } catch (err) {
+    return { error: `Não deu para criar o fluxo: ${failure(err)}` };
+  }
+  redirect(`/fluxos/${id}?criado=1`);
+}
+
+export async function updateFlowAction(_prev: FormState, formData: FormData): Promise<FormState> {
+  await requireSession();
+  const id = text(formData, "id");
+  if (!(await getAutomation(id))) return { error: "Fluxo não encontrado." };
+  const parsed = await readFlowForm(formData);
+  if ("error" in parsed) return parsed;
+  try {
+    await updateAutomation(id, parsed.flow);
+  } catch (err) {
+    return { error: `Não deu para salvar: ${failure(err)}` };
+  }
+  redirect(`/fluxos/${id}?salvo=1`);
+}
+
+/** Para onde voltar depois de uma ação rápida (a lista ou o detalhe). */
+const backTo = (formData: FormData, id: string) => (text(formData, "back") === "lista" ? "/fluxos" : `/fluxos/${id}`);
+
+export async function toggleFlowAction(formData: FormData) {
   await requireSession();
   const id = text(formData, "id");
   await setAutomationActive(id, text(formData, "active") === "true");
-  redirect(`/gatilhos/${id}`);
+  redirect(backTo(formData, id));
 }
 
-/** Roda o gatilho na hora, sem esperar o próximo minuto. */
+export async function archiveFlowAction(formData: FormData) {
+  await requireSession();
+  const id = text(formData, "id");
+  await setAutomationArchived(id, true);
+  redirect("/fluxos?arquivado=1");
+}
+
+export async function unarchiveFlowAction(formData: FormData) {
+  await requireSession();
+  const id = text(formData, "id");
+  await setAutomationArchived(id, false);
+  redirect("/fluxos?aba=arquivados&restaurado=1");
+}
+
+export async function deleteFlowAction(formData: FormData) {
+  await requireSession();
+  await deleteAutomation(text(formData, "id"));
+  redirect("/fluxos?aba=arquivados&excluido=1");
+}
+
+/** Roda o fluxo na hora, sem esperar a próxima rodada. */
 export async function runNowAction(formData: FormData) {
   await requireSession();
   const id = text(formData, "id");
@@ -88,18 +139,12 @@ export async function runNowAction(formData: FormData) {
     query = new URLSearchParams({
       verificado: "1",
       novos: String(report.matched),
-      enviados: String(report.sent),
+      enviados: String(report.sent + report.gateDelivered),
       falhas: String(report.failed + report.errors.length),
       ...(report.skippedLocked > 0 ? { ocupado: "1" } : {}),
     }).toString();
   } catch {
     query = "verificado=erro";
   }
-  redirect(`/gatilhos/${id}?${query}`);
-}
-
-export async function deleteAutomationAction(formData: FormData) {
-  await requireSession();
-  await deleteAutomation(text(formData, "id"));
-  redirect("/gatilhos?excluido=1");
+  redirect(`/fluxos/${id}?${query}`);
 }

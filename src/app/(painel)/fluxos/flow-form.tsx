@@ -4,8 +4,8 @@ import { useActionState, useMemo, useState } from "react";
 import { Icon } from "@/components/icons";
 import type { InstagramMedia } from "@/lib/instagram";
 import { findKeyword, parseKeywords, renderTemplate } from "@/lib/matching";
-import { createAutomationAction, type FormState } from "../actions";
-import { MediaThumb } from "../media-thumb";
+import { createFlowAction, updateFlowAction, type FormState } from "./actions";
+import { MediaThumb } from "@/components/media-thumb";
 
 type Props = {
   template: {
@@ -15,22 +15,34 @@ type Props = {
   };
   account: { id: string; username: string };
   media: InstagramMedia[];
+  /** Editando um fluxo existente: id e valores atuais. */
+  edit?: {
+    id: string;
+    name: string;
+    mediaId: string;
+    keywords: string;
+    linkUrl: string;
+    dmText: string;
+    publicReply: string | null;
+    gateText: string;
+    nudgeText: string;
+  };
 };
 
 const EXAMPLE_USER = "ana.silva";
 
-export function NewAutomationForm({ template, account, media }: Props) {
-  const [state, formAction, pending] = useActionState<FormState, FormData>(createAutomationAction, {});
-  const [name, setName] = useState(template.defaults.name);
-  const [mediaId, setMediaId] = useState(media[0]?.id ?? "");
-  const [keywords, setKeywords] = useState(template.defaults.keywords);
-  const [linkUrl, setLinkUrl] = useState("");
-  const [dmText, setDmText] = useState(template.defaults.dmText);
-  const [replyOn, setReplyOn] = useState(true);
-  const [publicReply, setPublicReply] = useState(template.defaults.publicReply);
+export function FlowForm({ template, account, media, edit }: Props) {
+  const [state, formAction, pending] = useActionState<FormState, FormData>(edit ? updateFlowAction : createFlowAction, {});
+  const [name, setName] = useState(edit?.name ?? template.defaults.name);
+  const [mediaId, setMediaId] = useState(edit?.mediaId ?? media[0]?.id ?? "");
+  const [keywords, setKeywords] = useState(edit?.keywords ?? template.defaults.keywords);
+  const [linkUrl, setLinkUrl] = useState(edit?.linkUrl ?? "");
+  const [dmText, setDmText] = useState(edit ? edit.dmText.replace(/\n?\{\{\s*link\s*\}\}\s*$/i, "") : template.defaults.dmText);
+  const [replyOn, setReplyOn] = useState(edit ? edit.publicReply !== null : true);
+  const [publicReply, setPublicReply] = useState(edit?.publicReply ?? template.defaults.publicReply);
   const [testComment, setTestComment] = useState("");
-  const [gateText, setGateText] = useState(template.defaults.gateText ?? "");
-  const [nudgeText, setNudgeText] = useState(template.defaults.nudgeText ?? "");
+  const [gateText, setGateText] = useState(edit?.gateText ?? template.defaults.gateText ?? "");
+  const [nudgeText, setNudgeText] = useState(edit?.nudgeText ?? template.defaults.nudgeText ?? "");
   // Prévia do portão: simular quem já segue ou quem ainda não segue.
   const [simFollows, setSimFollows] = useState(false);
 
@@ -46,12 +58,13 @@ export function NewAutomationForm({ template, account, media }: Props) {
   const gate = template.gate;
 
   return (
-    <form action={formAction} className="mt-10 grid gap-8 lg:grid-cols-[minmax(0,1fr)_380px]">
+    <form action={formAction} className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_380px]">
       <input type="hidden" name="template" value={template.id} />
+      {edit && <input type="hidden" name="id" value={edit.id} />}
       <input type="hidden" name="accountId" value={account.id} />
       <input type="hidden" name="mediaId" value={mediaId} />
 
-      <div className="grid content-start gap-8">
+      <div className="grid content-start gap-4">
         <Step n={1} title="Qual post?" hint={`Os ${media.length} posts mais recentes de @${account.username}.`}>
           {media.length === 0 ? (
             <p className="text-sm text-fg-3">Nenhum post encontrado nessa conta.</p>
@@ -100,7 +113,7 @@ export function NewAutomationForm({ template, account, media }: Props) {
           {parsedKeywords.length > 0 && (
             <div className="mt-3 flex flex-wrap gap-1.5">
               {parsedKeywords.map((k) => (
-                <span key={k} className="pill text-fg">
+                <span key={k} className="tag text-fg">
                   {k}
                 </span>
               ))}
@@ -142,7 +155,7 @@ export function NewAutomationForm({ template, account, media }: Props) {
             className="input min-h-[132px] py-3 leading-relaxed"
             required
           />
-          <p className="mt-1.5 text-right font-mono text-[11px] text-fg-3">{dmText.length}/1000</p>
+          <p className="mt-1.5 text-right text-[12px] text-fg-3">{dmText.length}/1000</p>
         </Step>
 
         {gate && (
@@ -206,7 +219,7 @@ export function NewAutomationForm({ template, account, media }: Props) {
           )}
         </Step>
 
-        <Step n={gate ? 6 : 5} title="Nome do gatilho" hint="Só para você achar depois.">
+        <Step n={gate ? 6 : 5} title="Nome do fluxo" hint="Só para você achar depois.">
           <input name="name" value={name} onChange={(e) => setName(e.target.value)} className="input" required />
         </Step>
 
@@ -219,18 +232,18 @@ export function NewAutomationForm({ template, account, media }: Props) {
 
         <div className="flex flex-wrap items-center gap-3">
           <button type="submit" className="btn btn-solid" disabled={pending || !mediaId}>
-            <Icon name="bolt" />
-            {pending ? "Ativando…" : "Ativar gatilho"}
+            <Icon name={edit ? "check" : "bolt"} />
+            {edit ? (pending ? "Salvando…" : "Salvar alterações") : pending ? "Ativando…" : "Ativar fluxo"}
           </button>
-          <span className="text-sm text-fg-3">Vale para comentários feitos a partir de agora.</span>
+          <span className="text-sm text-fg-3">{edit ? "As mudanças valem a partir da próxima rodada." : "Vale para comentários feitos a partir de agora."}</span>
         </div>
       </div>
 
       <aside className="lg:sticky lg:top-24 lg:self-start" aria-label="Prévia">
-        <p className="eyebrow">Prévia ao vivo</p>
+        <p className="section-title">Prévia ao vivo</p>
         <div className="card mt-3 overflow-hidden">
           <div className="border-b border-line p-4">
-            <p className="font-mono text-[10.5px] tracking-[0.1em] text-fg-3 uppercase">Comentário no post</p>
+            <p className="text-[12px] font-medium text-fg-3">Comentário no post</p>
             <div className="mt-3 flex items-start gap-2.5">
               <span className="grid size-7 flex-none place-items-center rounded-full bg-panel-2 font-mono text-[9px]">AS</span>
               <div className="min-w-0 text-sm">
@@ -244,7 +257,7 @@ export function NewAutomationForm({ template, account, media }: Props) {
                 />
               </div>
             </div>
-            <p className={`mt-3 inline-flex items-center gap-1.5 font-mono text-[11px] ${matched ? "text-ok" : "text-fg-3"}`}>
+            <p className={`mt-3 inline-flex items-center gap-1.5 text-[12px] ${matched ? "text-ok" : "text-fg-3"}`}>
               <Icon name={matched ? "check" : "x"} className="size-3" />
               {matched ? `bateu com “${matched}”` : "não bate com nenhuma palavra"}
             </p>
@@ -260,9 +273,9 @@ export function NewAutomationForm({ template, account, media }: Props) {
           </div>
           <div className="p-4">
             <div className="flex items-center justify-between gap-2">
-              <p className="font-mono text-[10.5px] tracking-[0.1em] text-fg-3 uppercase">Direct para @{EXAMPLE_USER}</p>
+              <p className="text-[12px] font-medium text-fg-3">Direct para @{EXAMPLE_USER}</p>
               {gate && (
-                <div className="flex rounded-lg border border-line p-0.5 font-mono text-[10.5px]" role="group" aria-label="Simular">
+                <div className="flex rounded-lg border border-line p-0.5 text-[12px]" role="group" aria-label="Simular">
                   {[
                     { value: false, label: "não segue" },
                     { value: true, label: "já segue" },
@@ -284,15 +297,15 @@ export function NewAutomationForm({ template, account, media }: Props) {
               <div className="mt-3 grid gap-2">
                 <Bubble>{renderTemplate(gateText, vars) || "…"}</Bubble>
                 <QuickReply />
-                <p className="text-right font-mono text-[10.5px] text-fg-3">ela toca em “Já segui ✅” sem seguir…</p>
+                <p className="text-right text-[12px] text-fg-3">ela toca em “Já segui ✅” sem seguir…</p>
                 <Bubble>{renderTemplate(nudgeText, vars) || "…"}</Bubble>
                 <QuickReply />
-                <p className="text-right font-mono text-[10.5px] text-ok">…segue e toca de novo → recebe o link</p>
+                <p className="text-right text-[12px] text-ok">…segue e toca de novo → recebe o link</p>
               </div>
             ) : matched ? (
               <div className="mt-3 max-w-[92%] rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-fg [overflow-wrap:anywhere]">
                 {dmPreview || "…"}
-                <span className="mt-2 block border-t border-line pt-2 font-mono text-[10.5px] text-fg-3">
+                <span className="mt-2 block border-t border-line pt-2 text-[12px] text-fg-3">
                   + link do post (a Meta anexa sozinha)
                 </span>
               </div>
@@ -308,15 +321,15 @@ export function NewAutomationForm({ template, account, media }: Props) {
 
 function Step({ n, title, hint, children }: { n: number; title: string; hint?: string; children: React.ReactNode }) {
   return (
-    <section className="grid gap-3">
-      <div className="flex items-baseline gap-3">
-        <span className="font-mono text-[11px] text-fg-3">0{n}</span>
+    <section className="card p-5">
+      <div className="mb-4 flex items-start gap-3">
+        <span className="grid size-6 flex-none place-items-center rounded-full bg-panel-2 text-[12px] font-semibold text-fg-2">{n}</span>
         <div>
-          <h2 className="font-sans text-[16px] font-medium">{title}</h2>
-          {hint && <p className="text-sm text-fg-3">{hint}</p>}
+          <h2 className="section-title">{title}</h2>
+          {hint && <p className="mt-0.5 text-[13px] text-fg-3">{hint}</p>}
         </div>
       </div>
-      <div className="pl-8">{children}</div>
+      {children}
     </section>
   );
 }

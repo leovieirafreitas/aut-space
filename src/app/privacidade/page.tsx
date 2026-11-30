@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 export default function PrivacyPage() {
   return (
-    <LegalPage eyebrow="Documentos" title={<>Política de <em>privacidade</em></>}>
+    <LegalPage title="Política de privacidade">
       <h2>Quem somos</h2>
       <p>
         O {LEGAL.product} é uma ferramenta de automação para contas profissionais do Instagram. Ele responde

@@ -19,25 +19,22 @@ const LOGIN_ERRORS: Record<string, string> = {
 };
 
 const PILLARS: { icon: IconName; label: string }[] = [
+  { icon: "instagram", label: "API oficial do Instagram" },
   { icon: "bubble", label: "Comentário vira direct" },
   { icon: "cal", label: "Posts agendados" },
   { icon: "chart", label: "Dados que mostram o que funciona" },
-  { icon: "user", label: "Contatos" },
 ];
 
 const STEPS = [
   {
-    n: "01",
     title: "Você entra com o Instagram",
-    body: "Na tela oficial da Meta, e escolhe quais contas compartilhar. A senha fica com a Meta; o Aut Space nunca vê.",
+    body: "Na tela oficial da Meta, escolhendo quais contas compartilhar. A senha fica com a Meta; o Aut Space nunca vê.",
   },
   {
-    n: "02",
-    title: "Guardamos o token da empresa",
-    body: "Um token de sistema do seu portfólio, criptografado (AES-256) no nosso banco no Supabase. Só o servidor abre.",
+    title: "O token fica criptografado",
+    body: "Um token de sistema do seu portfólio, guardado com AES-256 no banco. Só o servidor abre.",
   },
   {
-    n: "03",
     title: "Conferimos todo dia",
     body: "Um cron diário confere o token na Meta e atualiza seguidores e posts. Se algo mudar, o painel avisa.",
   },
@@ -47,58 +44,51 @@ export default function Home(props: PageProps<"/">) {
   return (
     <>
       <header className="border-b border-line">
-        <div className="wrap flex h-[58px] items-center gap-6">
+        <div className="wrap flex h-14 items-center gap-6">
           <Brand />
-          <span className="pill ml-auto">Fase 0 · conexão</span>
         </div>
       </header>
 
-      <main className="glow flex-1 overflow-hidden">
-        <section className="wrap grid items-center gap-10 pt-16 pb-14 md:grid-cols-[minmax(0,1.2fr)_minmax(0,.8fr)] md:pt-24">
-          <div>
-            <Suspense>
-              <LoginError searchParams={props.searchParams} />
-            </Suspense>
+      <main className="flex-1">
+        <section className="wrap pt-16 pb-14 md:pt-24">
+          <Suspense>
+            <LoginError searchParams={props.searchParams} />
+          </Suspense>
 
-            <span className="badge">
-              <i className="dot" />
-              API oficial do Instagram · sem intermediário
+          <h1 className="max-w-[18ch] text-[clamp(36px,5.6vw,56px)] leading-[1.05] font-semibold tracking-[-0.03em]">
+            Automação do{" "}
+            <span className="bg-[linear-gradient(90deg,var(--ig-1),var(--ig-2)_45%,var(--ig-3))] bg-clip-text text-transparent">
+              Instagram
             </span>
+            , direto na API oficial.
+          </h1>
 
-            <h1 className="grad mt-6 text-[clamp(52px,8.4vw,100px)] leading-[0.94] tracking-[-0.018em]">
-              Instagram em <em>piloto automático.</em>
-            </h1>
+          <p className="mt-5 max-w-[58ch] text-[17px] text-fg-2">
+            Comentou a palavra, recebe o direct. Posts que saem na hora certa. Números que mostram o que funciona.
+          </p>
 
-            <p className="mt-5 max-w-[56ch] text-[17px] text-fg-2">
-              Comentou a palavra, recebe o direct. Posts que saem na hora certa. Números que mostram o que
-              funciona. Tudo falando direto com a Meta.
-            </p>
+          <Suspense fallback={<LoggedOutActions />}>
+            <Actions />
+          </Suspense>
 
-            <Suspense fallback={<LoggedOutActions />}>
-              <Actions />
-            </Suspense>
-
-            <ul className="mt-10 flex flex-wrap gap-x-6 gap-y-2 text-[13px] font-medium text-fg-2">
-              {PILLARS.map((p) => (
-                <li key={p.label} className="inline-flex items-center gap-2">
-                  <Icon name={p.icon} className="size-4 text-fg" />
-                  {p.label}
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <Cube />
+          <ul className="mt-10 flex flex-wrap gap-x-6 gap-y-2 text-[13.5px] text-fg-2">
+            {PILLARS.map((p) => (
+              <li key={p.label} className="inline-flex items-center gap-2">
+                <Icon name={p.icon} className="size-4 text-fg" />
+                {p.label}
+              </li>
+            ))}
+          </ul>
         </section>
 
         <section className="wrap border-t border-line py-14">
-          <p className="eyebrow">Como a conexão funciona</p>
-          <ol className="mt-6 grid gap-4 md:grid-cols-3">
-            {STEPS.map((step) => (
-              <li key={step.n} className="card p-5">
-                <span className="font-mono text-[11px] tracking-[0.1em] text-fg-3">{step.n}</span>
-                <h3 className="mt-2 text-[17px] font-medium tracking-[-0.01em]">{step.title}</h3>
-                <p className="mt-1.5 text-sm text-fg-2">{step.body}</p>
+          <h2 className="section-title">Como a conexão funciona</h2>
+          <ol className="mt-5 grid gap-3 md:grid-cols-3">
+            {STEPS.map((step, i) => (
+              <li key={step.title} className="card p-5">
+                <span className="text-[12.5px] text-fg-3">Passo {i + 1}</span>
+                <h3 className="mt-1.5 text-[15px]">{step.title}</h3>
+                <p className="mt-1.5 text-[13.5px] text-fg-2">{step.body}</p>
               </li>
             ))}
           </ol>
@@ -107,10 +97,7 @@ export default function Home(props: PageProps<"/">) {
 
       <footer className="border-t border-line">
         <div className="wrap flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-6 text-[13px] text-fg-3">
-          <div className="flex flex-wrap gap-x-6 gap-y-1">
-            <span>Aut Space · Fase 0</span>
-            <span>Só contas profissionais (Business ou Creator) e públicas.</span>
-          </div>
+          <span>Só contas profissionais (Business ou Creator) e públicas.</span>
           <LegalFooterLinks />
         </div>
       </footer>
@@ -125,7 +112,7 @@ async function LoginError({ searchParams }: { searchParams: PageProps<"/">["sear
   return (
     <div
       role="alert"
-      className="mb-6 flex max-w-[60ch] items-start gap-3 rounded-xl border border-err/30 bg-err/5 px-4 py-3 text-sm text-fg"
+      className="mb-6 flex max-w-[60ch] items-start gap-3 rounded-lg border border-err/30 bg-err/5 px-4 py-3 text-sm text-fg"
     >
       <Icon name="alert" className="mt-0.5 size-4 text-err" />
       <span>{message}</span>
@@ -138,7 +125,7 @@ async function Actions() {
   if (!session) return <LoggedOutActions />;
   return (
     <div className="mt-8 flex flex-wrap items-center gap-2.5">
-      <Link href="/contas" className="btn btn-solid">
+      <Link href="/fluxos" className="btn btn-solid">
         Abrir o painel
         <Icon name="arrow" />
       </Link>
@@ -158,30 +145,6 @@ function LoggedOutActions() {
         <Icon name="lock" className="size-3.5" />
         Login oficial da Meta
       </span>
-    </div>
-  );
-}
-
-const FACES: { cls: string; icon: IconName; label: string }[] = [
-  { cls: "f1", icon: "bubble", label: "Comentário" },
-  { cls: "f2", icon: "send", label: "Direct" },
-  { cls: "f3", icon: "cal", label: "Agenda" },
-  { cls: "f4", icon: "chart", label: "Dados" },
-  { cls: "f5", icon: "bolt", label: "Gatilho" },
-  { cls: "f6", icon: "user", label: "Contatos" },
-];
-
-function Cube() {
-  return (
-    <div className="stage max-md:order-first max-md:h-[240px]" aria-hidden="true">
-      <div className="cube">
-        {FACES.map((face) => (
-          <div key={face.cls} className={`face ${face.cls}`}>
-            <Icon name={face.icon} />
-            {face.label}
-          </div>
-        ))}
-      </div>
     </div>
   );
 }

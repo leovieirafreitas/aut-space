@@ -23,6 +23,7 @@ export type Automation = {
   gateText: string | null;
   nudgeText: string | null;
   active: boolean;
+  archivedAt: Date | null;
   startsAt: Date;
   lastPolledAt: Date | null;
   lastError: string | null;
@@ -48,6 +49,7 @@ type AutomationRow = {
   gate_text: string | null;
   nudge_text: string | null;
   active: boolean;
+  archived_at: string | null;
   starts_at: string;
   last_polled_at: string | null;
   last_error: string | null;
@@ -56,7 +58,7 @@ type AutomationRow = {
 };
 
 const COLUMNS =
-  "id, account_id, name, template, media_id, media_permalink, media_caption, media_thumbnail_url, media_type, keywords, dm_text, link_url, public_reply_text, gate_text, nudge_text, active, starts_at, last_polled_at, last_error, created_at, accounts(username)";
+  "id, account_id, name, template, media_id, media_permalink, media_caption, media_thumbnail_url, media_type, keywords, dm_text, link_url, public_reply_text, gate_text, nudge_text, active, archived_at, starts_at, last_polled_at, last_error, created_at, accounts(username)";
 
 const toDate = (value: string | null) => (value ? new Date(value) : null);
 
@@ -79,6 +81,7 @@ function toAutomation(row: AutomationRow): Automation {
     gateText: row.gate_text,
     nudgeText: row.nudge_text,
     active: row.active,
+    archivedAt: toDate(row.archived_at),
     startsAt: new Date(row.starts_at),
     lastPolledAt: toDate(row.last_polled_at),
     lastError: row.last_error,
@@ -91,10 +94,12 @@ function check<T>(result: { data: T; error: { message: string } | null }): T {
   return result.data;
 }
 
-export async function listAutomations(): Promise<(Automation & { stats: AutomationStats })[]> {
-  const rows = check(
-    await db().from("automations").select(COLUMNS).order("created_at", { ascending: false }).returns<AutomationRow[]>(),
-  );
+export async function listAutomations(
+  options: { archived?: boolean } = {},
+): Promise<(Automation & { stats: AutomationStats })[]> {
+  let query = db().from("automations").select(COLUMNS).order("created_at", { ascending: false });
+  query = options.archived ? query.not("archived_at", "is", null) : query.is("archived_at", null);
+  const rows = check(await query.returns<AutomationRow[]>());
   const runs = check(
     await db().from("automation_runs").select("automation_id, dm_status").returns<{ automation_id: string; dm_status: string }[]>(),
   );
@@ -205,6 +210,61 @@ export async function setAutomationActive(id: string, active: boolean) {
     await db()
       .from("automations")
       .update(active ? { active, starts_at: new Date().toISOString(), last_polled_at: null } : { active })
+      .eq("id", id),
+  );
+}
+
+/** Quantos fluxos ativos (não arquivados) e arquivados existem. */
+export async function countAutomations() {
+  const [active, archived] = await Promise.all([
+    db().from("automations").select("id", { count: "exact", head: true }).is("archived_at", null),
+    db().from("automations").select("id", { count: "exact", head: true }).not("archived_at", "is", null),
+  ]);
+  return { active: active.count ?? 0, archived: archived.count ?? 0 };
+}
+
+/** Edita um fluxo. Trocar de post copia de novo os dados do post da Meta. */
+export async function updateAutomation(id: string, input: NewAutomation) {
+  const current = check(
+    await db().from("automations").select("media_id").eq("id", id).single<{ media_id: string }>(),
+  );
+  let mediaFields = {};
+  if (current && current.media_id !== input.mediaId) {
+    const media = await getMedia(await accountToken(input.accountId), input.mediaId);
+    mediaFields = {
+      media_id: media.id,
+      media_permalink: media.permalink,
+      media_caption: media.caption,
+      media_thumbnail_url: media.thumbnailUrl ?? media.mediaUrl,
+      media_type: media.mediaType,
+      // Post novo: só valem comentários de agora em diante.
+      starts_at: new Date().toISOString(),
+      last_polled_at: null,
+    };
+  }
+  check(
+    await db()
+      .from("automations")
+      .update({
+        ...mediaFields,
+        name: input.name,
+        keywords: input.keywords,
+        dm_text: input.dmText,
+        link_url: input.linkUrl,
+        public_reply_text: input.publicReplyText,
+        gate_text: input.gateText,
+        nudge_text: input.nudgeText,
+      })
+      .eq("id", id),
+  );
+}
+
+/** Arquiva (para de rodar e some da lista) ou tira do arquivo (volta pausado). */
+export async function setAutomationArchived(id: string, archived: boolean) {
+  check(
+    await db()
+      .from("automations")
+      .update(archived ? { archived_at: new Date().toISOString(), active: false } : { archived_at: null })
       .eq("id", id),
   );
 }

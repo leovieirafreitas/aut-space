@@ -361,6 +361,40 @@ export async function replyToComment(token: string, commentId: string, message: 
   return { id: json.id != null ? String(json.id) : null };
 }
 
+/* ---------- Publicação (Fase 2) ---------- */
+
+/** Cria um container de mídia (foto, vídeo, item de carrossel, carrossel, Reel ou story). Devolve o ID. */
+export async function createMediaContainer(
+  token: string,
+  igUserId: string,
+  params: Record<string, string | boolean>,
+): Promise<string> {
+  const json = await graphPost(`${igUserId}/media`, token, params);
+  if (json.id == null) throw new InstagramApiError("Container: resposta sem id", 200);
+  return String(json.id);
+}
+
+/** Andamento do container: FINISHED, IN_PROGRESS, ERROR, EXPIRED ou PUBLISHED. */
+export async function getContainerStatus(token: string, containerId: string) {
+  const json = await graphGet(containerId, token, { fields: "status_code,status" });
+  return { code: str(json.status_code) ?? "UNKNOWN", detail: str(json.status) };
+}
+
+/** Publica um container pronto. Devolve o ID do post publicado. */
+export async function publishContainer(token: string, igUserId: string, containerId: string): Promise<string> {
+  const json = await graphPost(`${igUserId}/media_publish`, token, { creation_id: containerId });
+  if (json.id == null) throw new InstagramApiError("Publicar: resposta sem id", 200);
+  return String(json.id);
+}
+
+/** Quantos posts a conta publicou pela API nas últimas 24h e o limite (hoje, 100). */
+export async function getPublishingLimit(token: string, igUserId: string) {
+  const json = await graphGet(`${igUserId}/content_publishing_limit`, token, { fields: "config,quota_usage" });
+  const item = (Array.isArray(json.data) ? (json.data as Json[])[0] : json) ?? {};
+  const config = (item.config ?? {}) as Json;
+  return { used: Number(item.quota_usage) || 0, total: Number(config.quota_total) || 100 };
+}
+
 /** 6. Perfil de uma conta profissional do Instagram. */
 export async function getInstagramProfile(token: string, igUserId: string): Promise<InstagramProfile> {
   const json = await graphGet(igUserId, token, { fields: PROFILE_FIELDS });

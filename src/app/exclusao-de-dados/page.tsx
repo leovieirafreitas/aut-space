@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 export default function DataDeletionPage() {
   return (
-    <LegalPage eyebrow="Documentos" title={<>Exclusão de <em>dados</em></>}>
+    <LegalPage title="Exclusão de dados">
       <h2>Se você conectou uma conta ao {LEGAL.product}</h2>
       <ol>
         <li>

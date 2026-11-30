@@ -13,7 +13,8 @@ export type TemplateId =
   | "gift_followers"
   | "email_capture"
   | "dm_keyword"
-  | "story_reply";
+  | "story_reply"
+  | "custom";
 
 export type TemplateGoal = "Gerar tráfego" | "Ganhar seguidores" | "Montar sua lista" | "Engajar o público";
 export type TemplateTrigger = "Comentário" | "Direct" | "Story";
@@ -31,6 +32,8 @@ export type Template = {
   blockedReason?: string;
   /** Portão de seguidor: o link só sai para quem segue a conta. */
   gate?: boolean;
+  /** Não aparece na grade (ex.: "Começar do zero"). */
+  hidden?: boolean;
   defaults?: {
     name: string;
     keywords: string;
@@ -43,8 +46,7 @@ export type Template = {
   };
 };
 
-const NEEDS_REPLIES =
-  "Precisa ler a resposta da pessoa no direct. Chega com os webhooks, depois da aprovação da Meta (etapa 2).";
+const NEEDS_REPLIES = "Em breve: precisa ler a resposta da pessoa no direct.";
 
 export const TEMPLATES: Template[] = [
   {
@@ -154,5 +156,17 @@ export const TEMPLATES: Template[] = [
     blockedReason: NEEDS_REPLIES,
   },
 ];
+
+TEMPLATES.push({
+  id: "custom",
+  title: "Fluxo do zero",
+  description: "Você escreve tudo: palavras, direct e resposta pública.",
+  goal: "Engajar o público",
+  trigger: "Comentário",
+  icon: "plus",
+  available: true,
+  hidden: true,
+  defaults: { name: "Novo fluxo", keywords: "", dmText: "", publicReply: "" },
+});
 
 export const getTemplate = (id: string | undefined | null) => TEMPLATES.find((t) => t.id === id) ?? null;

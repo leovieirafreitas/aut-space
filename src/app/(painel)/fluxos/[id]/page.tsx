@@ -9,22 +9,16 @@ import { getAutomation, listGates, listRuns, type Gate, type Run } from "@/lib/a
 import { renderTemplate } from "@/lib/matching";
 import { getTemplate } from "@/lib/templates";
 import { formatDateTime } from "@/lib/format";
-import { deleteAutomationAction, runNowAction, toggleAutomationAction } from "../actions";
-import { MediaThumb } from "../media-thumb";
+import { archiveFlowAction, runNowAction, toggleFlowAction, unarchiveFlowAction } from "../actions";
+import { MediaThumb } from "@/components/media-thumb";
 
-export const metadata: Metadata = { title: "Gatilho" };
+export const metadata: Metadata = { title: "Fluxo" };
 
-export default function AutomationPage(props: PageProps<"/gatilhos/[id]">) {
+export default function FlowPage(props: PageProps<"/fluxos/[id]">) {
   return (
-    <main className="wrap flex-1 py-12 md:py-16">
-      <Link href="/gatilhos" className="inline-flex items-center gap-1.5 text-sm text-fg-3 no-underline hover:text-fg">
-        <Icon name="arrow" className="size-3.5 rotate-180" />
-        Gatilhos
-      </Link>
-      <Suspense fallback={<div className="card mt-8 h-[480px] animate-pulse bg-white/[0.02]" />}>
-        <Content params={props.params} searchParams={props.searchParams} />
-      </Suspense>
-    </main>
+    <Suspense fallback={<div className="card h-[480px] animate-pulse" />}>
+      <Content params={props.params} searchParams={props.searchParams} />
+    </Suspense>
   );
 }
 
@@ -32,8 +26,8 @@ async function Content({
   params,
   searchParams,
 }: {
-  params: PageProps<"/gatilhos/[id]">["params"];
-  searchParams: PageProps<"/gatilhos/[id]">["searchParams"];
+  params: PageProps<"/fluxos/[id]">["params"];
+  searchParams: PageProps<"/fluxos/[id]">["searchParams"];
 }) {
   await requireSession();
   const [{ id }, query] = await Promise.all([params, searchParams]);
@@ -46,25 +40,29 @@ async function Content({
   const sent = runs.filter((r) => r.dmStatus === "sent").length;
   const failed = runs.filter((r) => r.dmStatus === "failed").length;
   const example = { username: "ana.silva", link: automation.linkUrl };
+  const archived = automation.archivedAt !== null;
 
   return (
     <>
-      <div className="mt-6 flex flex-wrap items-start justify-between gap-6">
-        <div className="flex min-w-0 gap-4">
-          <MediaThumb src={automation.mediaThumbnailUrl} type={automation.mediaType} className="size-20" />
+      <Link href="/fluxos" className="mb-4 inline-flex items-center gap-1.5 text-[13px] text-fg-3 no-underline hover:text-fg">
+        <Icon name="arrow" className="size-3.5 rotate-180" />
+        Posts e Reels
+      </Link>
+      <div className="flex flex-wrap items-start justify-between gap-6">
+        <div className="flex min-w-0 items-center gap-4">
+          <MediaThumb src={automation.mediaThumbnailUrl} type={automation.mediaType} className="size-16" />
           <div className="min-w-0">
-            <p className="eyebrow">
-              {getTemplate(automation.template)?.title ?? "Gatilho"} · @{automation.accountUsername}
-            </p>
-            <h1 className="grad mt-2 text-[clamp(30px,4vw,44px)] leading-tight tracking-[-0.012em]">{automation.name}</h1>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <span className={`pill ${automation.active ? "border-ok/30 text-ok" : ""}`}>
-                <i className={`dot ${automation.active ? "" : "dot-warn"}`} />
-                {automation.active ? "Ativo · lendo a cada minuto" : "Pausado"}
+            <h1 className="page-title">{automation.name}</h1>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[13px] text-fg-3">
+              <span className={`status ${archived ? "" : automation.active ? "status-ok" : "status-warn"}`}>
+                {archived ? "Arquivado" : automation.active ? "Ativo" : "Pausado"}
               </span>
+              <span>{getTemplate(automation.template)?.title ?? "Fluxo"}</span>
+              <span>·</span>
+              <span>@{automation.accountUsername}</span>
               {automation.mediaPermalink && (
-                <a href={automation.mediaPermalink} target="_blank" rel="noopener" className="pill no-underline hover:text-fg">
-                  Ver post ↗
+                <a href={automation.mediaPermalink} target="_blank" rel="noopener" className="inline-flex items-center gap-1 text-fg-2 no-underline hover:text-fg">
+                  Ver post <Icon name="external" className="size-3.5" />
                 </a>
               )}
             </div>
@@ -72,47 +70,62 @@ async function Content({
         </div>
 
         <div className="flex flex-wrap gap-2">
-          <form action={runNowAction}>
-            <input type="hidden" name="id" value={automation.id} />
-            <button type="submit" className="btn btn-sm" disabled={!automation.active}>
-              <Icon name="refresh" />
-              Verificar agora
-            </button>
-          </form>
-          <form action={toggleAutomationAction}>
-            <input type="hidden" name="id" value={automation.id} />
-            <input type="hidden" name="active" value={String(!automation.active)} />
-            <button type="submit" className={`btn btn-sm ${automation.active ? "" : "btn-solid"}`}>
-              {automation.active ? "Pausar" : "Ativar"}
-            </button>
-          </form>
-          <details className="relative">
-            <summary className="btn btn-sm list-none text-err [&::-webkit-details-marker]:hidden">Excluir</summary>
-            <form
-              action={deleteAutomationAction}
-              className="card absolute right-0 z-10 mt-2 w-64 p-4 text-sm shadow-2xl shadow-black"
-            >
+          {!archived && (
+            <>
+              <form action={toggleFlowAction} className="flex items-center gap-2 pr-2">
+                <input type="hidden" name="id" value={automation.id} />
+                <input type="hidden" name="active" value={String(!automation.active)} />
+                <button type="submit" role="switch" aria-checked={automation.active} className="switch" aria-label={automation.active ? "Pausar" : "Ligar"} />
+                <span className="text-[13px] text-fg-2">{automation.active ? "Ligado" : "Desligado"}</span>
+              </form>
+              <form action={runNowAction}>
+                <input type="hidden" name="id" value={automation.id} />
+                <button type="submit" className="btn btn-sm" disabled={!automation.active}>
+                  <Icon name="refresh" />
+                  Verificar agora
+                </button>
+              </form>
+              <Link href={`/fluxos/${automation.id}/editar`} className="btn btn-sm">
+                <Icon name="edit" />
+                Editar
+              </Link>
+              <form action={archiveFlowAction}>
+                <input type="hidden" name="id" value={automation.id} />
+                <button type="submit" className="btn btn-sm">
+                  <Icon name="archive" />
+                  Arquivar
+                </button>
+              </form>
+            </>
+          )}
+          {archived && (
+            <form action={unarchiveFlowAction}>
               <input type="hidden" name="id" value={automation.id} />
-              <p className="text-fg-2">Excluir o gatilho e todo o registro dele? Os contatos continuam salvos.</p>
-              <button type="submit" className="btn btn-sm mt-3 w-full border-err/40 text-err">
-                Sim, excluir
+              <button type="submit" className="btn btn-sm">
+                <Icon name="refresh" />
+                Restaurar
               </button>
             </form>
-          </details>
+          )}
         </div>
       </div>
 
       <div className="mt-6 grid gap-3">
         {query.criado === "1" && (
           <Notice tone="ok" icon="check">
-            Gatilho ativo. Comentários feitos a partir de agora com {automation.keywords.join(", ")} recebem o direct em
-            até um minuto.
+            Fluxo ativo. Comentários feitos a partir de agora com {automation.keywords.join(", ")} recebem o direct em
+            segundos.
+          </Notice>
+        )}
+        {query.salvo === "1" && (
+          <Notice tone="ok" icon="check">
+            Alterações salvas.
           </Notice>
         )}
         {query.verificado === "1" && (
           <Notice tone={Number(query.falhas) > 0 ? "warn" : "ok"} icon="refresh">
             {query.ocupado === "1"
-              ? "O gatilho já estava sendo lido pelo cron. Confira de novo em alguns segundos."
+              ? "O fluxo já estava sendo lido. Confira de novo em alguns segundos."
               : `Verificado agora: ${query.novos} comentário(s) novo(s) com a palavra, ${query.enviados} direct(s) enviado(s), ${query.falhas} falha(s).`}
           </Notice>
         )}
@@ -133,8 +146,8 @@ async function Content({
       <div className="mt-8 grid gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
         <section className="card">
           <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
-            <h2 className="font-sans text-[15px] font-medium">Registro</h2>
-            <span className="font-mono text-[11px] text-fg-3">
+            <h2 className="section-title">Registro</h2>
+            <span className="text-[12.5px] text-fg-3">
               {runs.length} comentário(s) · {sent} direct(s) · {failed} falha(s)
             </span>
           </div>
@@ -162,7 +175,7 @@ async function Content({
               <dt className="field-label">Palavras-chave</dt>
               <dd className="flex flex-wrap gap-1.5">
                 {automation.keywords.map((k) => (
-                  <span key={k} className="pill text-fg">
+                  <span key={k} className="tag text-fg">
                     {k}
                   </span>
                 ))}
@@ -217,12 +230,12 @@ async function Content({
 }
 
 const DM_LABELS: Record<string, { label: string; tone: string }> = {
-  sent: { label: "direct enviado", tone: "border-ok/30 text-ok" },
-  failed: { label: "direct falhou", tone: "border-err/30 text-err" },
+  sent: { label: "direct enviado", tone: "status-ok" },
+  failed: { label: "direct falhou", tone: "status-err" },
   pending: { label: "enviando…", tone: "" },
   skipped_duplicate: { label: "já recebeu antes", tone: "" },
   skipped_old: { label: "fora dos 7 dias", tone: "" },
-  gated: { label: "pediu para seguir", tone: "border-info/30 text-info" },
+  gated: { label: "pediu para seguir", tone: "status-info" },
 };
 
 function RunRow({ run }: { run: Run }) {
@@ -234,7 +247,7 @@ function RunRow({ run }: { run: Run }) {
           <span className="font-medium">@{run.commenterUsername ?? "desconhecido"}</span>{" "}
           <span className="text-fg-2">{run.commentText}</span>
         </p>
-        <p className="mt-1 font-mono text-[11px] text-fg-3">
+        <p className="mt-1 text-[12.5px] text-fg-3">
           {formatDateTime(run.commentedAt ?? run.createdAt)}
           {run.keyword ? ` · palavra “${run.keyword}”` : ""}
         </p>
@@ -243,9 +256,9 @@ function RunRow({ run }: { run: Run }) {
         )}
       </div>
       <div className="flex flex-wrap items-start gap-1.5 sm:justify-end">
-        <span className={`pill ${dm.tone}`}>{dm.label}</span>
-        {run.replyStatus === "sent" && <span className="pill border-ok/30 text-ok">respondido</span>}
-        {run.replyStatus === "failed" && <span className="pill border-err/30 text-err">resposta falhou</span>}
+        <span className={`status ${dm.tone}`}>{dm.label}</span>
+        {run.replyStatus === "sent" && <span className="status status-ok">respondido</span>}
+        {run.replyStatus === "failed" && <span className="status status-err">resposta falhou</span>}
       </div>
     </li>
   );
@@ -253,8 +266,8 @@ function RunRow({ run }: { run: Run }) {
 
 const GATE_LABELS: Record<Gate["status"], { label: string; tone: string }> = {
   waiting_reply: { label: "esperando tocar no botão", tone: "" },
-  waiting_follow: { label: "tocou, ainda não segue", tone: "border-warn/30 text-warn" },
-  delivered: { label: "seguiu · link liberado", tone: "border-ok/30 text-ok" },
+  waiting_follow: { label: "tocou, ainda não segue", tone: "status-warn" },
+  delivered: { label: "seguiu · link liberado", tone: "status-ok" },
   expired: { label: "não seguiu em 7 dias", tone: "" },
 };
 
@@ -263,8 +276,8 @@ function GateSection({ gates }: { gates: Gate[] }) {
   return (
     <section className="card mt-8">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
-        <h2 className="font-sans text-[15px] font-medium">Portão de seguidor</h2>
-        <span className="font-mono text-[11px] text-fg-3">
+        <h2 className="section-title">Portão de seguidor</h2>
+        <span className="text-[12.5px] text-fg-3">
           {count("waiting_reply")} esperando · {count("waiting_follow")} ainda não segue · {count("delivered")} liberado(s)
         </span>
       </div>
@@ -280,7 +293,7 @@ function GateSection({ gates }: { gates: Gate[] }) {
               <li key={gate.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
                 <div className="min-w-0">
                   <p className="text-sm font-medium">@{gate.commenterUsername ?? "desconhecido"}</p>
-                  <p className="font-mono text-[11px] text-fg-3">
+                  <p className="text-[12.5px] text-fg-3">
                     entrou em {formatDateTime(gate.createdAt)}
                     {gate.lastUserMessageAt ? ` · respondeu em ${formatDateTime(gate.lastUserMessageAt)}` : ""}
                     {gate.checks > 0 ? ` · ${gate.checks} conferência(s)` : ""}
@@ -288,7 +301,7 @@ function GateSection({ gates }: { gates: Gate[] }) {
                   </p>
                   {gate.lastError && <p className="mt-1 text-xs break-words text-err">{gate.lastError}</p>}
                 </div>
-                <span className={`pill ${label.tone}`}>{label.label}</span>
+                <span className={`status ${label.tone}`}>{label.label}</span>
               </li>
             );
           })}

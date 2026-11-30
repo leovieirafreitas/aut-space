@@ -2,12 +2,14 @@ import { NextResponse, type NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
 import { runAutomations } from "@/lib/engine";
+import { runPublisher } from "@/lib/publisher";
 
 export const maxDuration = 60;
 
 /**
- * Roda os gatilhos (Fase 1). Chamado a cada minuto pelo pg_cron do Supabase,
+ * Roda a Agenda (Fase 2) e os gatilhos (Fase 1). Chamado a cada 10 segundos pelo pg_cron do Supabase,
  * com "Authorization: Bearer <CRON_SECRET>" guardado no Vault.
+ * A Agenda vem primeiro: um post publicado agora já sai com o gatilho ligado.
  */
 export async function GET(request: NextRequest) {
   const authorization = request.headers.get("authorization") ?? "";
@@ -24,11 +26,19 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    let publisher;
+    try {
+      publisher = await runPublisher();
+      if (publisher.errors.length > 0) console.error("[agenda] problemas:", publisher.errors);
+    } catch (err) {
+      console.error("[agenda] erro:", err instanceof Error ? err.message : err);
+      publisher = { error: "falha na agenda" };
+    }
     const report = await runAutomations();
     if (report.errors.length > 0 || report.failed > 0) {
       console.error("[gatilhos] execução com problemas:", { failed: report.failed, errors: report.errors });
     }
-    return NextResponse.json(report);
+    return NextResponse.json({ ...report, publisher });
   } catch (err) {
     console.error("[gatilhos] erro:", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "falha ao rodar os gatilhos" }, { status: 500 });

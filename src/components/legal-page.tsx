@@ -21,19 +21,18 @@ export function LegalFooterLinks() {
   );
 }
 
-export function LegalPage({ eyebrow, title, children }: { eyebrow: string; title: ReactNode; children: ReactNode }) {
+export function LegalPage({ title, children }: { title: ReactNode; children: ReactNode }) {
   return (
     <>
       <header className="border-b border-line">
-        <div className="wrap flex h-[58px] items-center gap-6">
+        <div className="wrap flex h-14 items-center gap-6">
           <Brand />
         </div>
       </header>
 
       <main className="wrap flex-1 py-12 md:py-16">
-        <p className="eyebrow">{eyebrow}</p>
-        <h1 className="grad mt-3 text-[clamp(40px,5.4vw,60px)] leading-none tracking-[-0.012em]">{title}</h1>
-        <p className="mt-4 font-mono text-xs text-fg-3">Atualizado em {LEGAL.updatedAt}</p>
+        <h1 className="text-[32px] leading-tight font-semibold tracking-[-0.02em]">{title}</h1>
+        <p className="mt-2 text-[13px] text-fg-3">Atualizado em {LEGAL.updatedAt}</p>
         <article className="legal mt-10 max-w-[68ch]">{children}</article>
       </main>
 

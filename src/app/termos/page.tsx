@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 export default function TermsPage() {
   return (
-    <LegalPage eyebrow="Documentos" title={<>Termos de <em>serviço</em></>}>
+    <LegalPage title="Termos de serviço">
       <h2>O serviço</h2>
       <p>
         O {LEGAL.product}, operado por <strong>{legalController()}</strong>, automatiza contas profissionais do
