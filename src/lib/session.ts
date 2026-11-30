@@ -5,8 +5,8 @@ import { cookiesAreSecure } from "./env";
 import { safeEqual, sign } from "./crypto";
 
 /*
-  Sessão do painel: um cookie assinado (HMAC) com a conta do Instagram que entrou.
-  Quem pode entrar é decidido no login (ALLOWED_IG_USERNAMES). Aqui só conferimos a assinatura.
+  Sessão do painel: um cookie assinado (HMAC) com o e-mail de quem entrou com e-mail e senha.
+  O Instagram é conectado depois, lá dentro. Aqui só conferimos a assinatura e a validade.
 */
 
 export const SESSION_COOKIE = "aut_session";
@@ -15,8 +15,7 @@ export const OAUTH_STATE_COOKIE = "aut_oauth_state";
 const MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 dias
 
 export type Session = {
-  igUserId: string;
-  username: string;
+  email: string;
   /** Expiração em segundos desde 1970. */
   exp: number;
 };
@@ -33,7 +32,7 @@ export function unsealSession(raw: string | undefined): Session | null {
     const [body, signature] = raw.split(".");
     if (!body || !signature || !safeEqual(signature, sign(body))) return null;
     const session = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Session;
-    if (!session.igUserId || !session.username || session.exp * 1000 < Date.now()) return null;
+    if (!session.email || session.exp * 1000 < Date.now()) return null;
     return session;
   } catch {
     // Assinatura inválida, JSON quebrado ou SESSION_SECRET ausente: sem sessão.

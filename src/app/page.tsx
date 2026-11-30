@@ -5,19 +5,6 @@ import { LegalFooterLinks } from "@/components/legal-page";
 import { Icon, type IconName } from "@/components/icons";
 import { getSession } from "@/lib/session";
 
-const LOGIN_ERRORS: Record<string, string> = {
-  negado: "Você cancelou o login no Instagram. Tente de novo quando quiser.",
-  meta: "A Meta recusou o login. Confira se a conta é profissional e se você tem uma função no app (admin ou testador).",
-  estado: "O login expirou ou começou em outra aba. Comece de novo por aqui.",
-  codigo: "A Meta não devolveu o código de acesso. Tente de novo.",
-  troca:
-    "Não deu para trocar o código pelo token. Confira o App ID, a chave secreta, o ID da configuração e a URL de retorno no painel da Meta.",
-  sem_conta: "Nenhuma conta do Instagram foi compartilhada no login. Entre de novo e marque as contas.",
-  nao_permitida: "Nenhuma das contas escolhidas está na lista de contas que podem entrar (ALLOWED_IG_USERNAMES).",
-  banco: "O Instagram deixou entrar, mas a conta não foi salva no Supabase. A migration já rodou?",
-  config: "Falta configurar o app. Preencha o .env.local seguindo o README.",
-};
-
 const PILLARS: { icon: IconName; label: string }[] = [
   { icon: "instagram", label: "API oficial do Instagram" },
   { icon: "bubble", label: "Comentário vira direct" },
@@ -27,8 +14,8 @@ const PILLARS: { icon: IconName; label: string }[] = [
 
 const STEPS = [
   {
-    title: "Você entra com o Instagram",
-    body: "Na tela oficial da Meta, escolhendo quais contas compartilhar. A senha fica com a Meta; o Aut Space nunca vê.",
+    title: "Você conecta o Instagram",
+    body: "Dentro do painel, pela tela oficial da Meta, escolhendo quais contas compartilhar. A senha do Instagram fica com a Meta.",
   },
   {
     title: "O token fica criptografado",
@@ -40,21 +27,20 @@ const STEPS = [
   },
 ];
 
-export default function Home(props: PageProps<"/">) {
+export default function Home() {
   return (
     <>
       <header className="border-b border-line">
         <div className="wrap flex h-14 items-center gap-6">
           <Brand />
+          <Link href="/entrar" className="btn btn-sm ml-auto">
+            Entrar
+          </Link>
         </div>
       </header>
 
       <main className="flex-1">
         <section className="wrap pt-16 pb-14 md:pt-24">
-          <Suspense>
-            <LoginError searchParams={props.searchParams} />
-          </Suspense>
-
           <h1 className="max-w-[18ch] text-[clamp(36px,5.6vw,56px)] leading-[1.05] font-semibold tracking-[-0.03em]">
             Automação do{" "}
             <span className="bg-[linear-gradient(90deg,var(--ig-1),var(--ig-2)_45%,var(--ig-3))] bg-clip-text text-transparent">
@@ -105,21 +91,6 @@ export default function Home(props: PageProps<"/">) {
   );
 }
 
-async function LoginError({ searchParams }: { searchParams: PageProps<"/">["searchParams"] }) {
-  const { erro } = await searchParams;
-  const message = typeof erro === "string" ? LOGIN_ERRORS[erro] : undefined;
-  if (!message) return null;
-  return (
-    <div
-      role="alert"
-      className="mb-6 flex max-w-[60ch] items-start gap-3 rounded-lg border border-err/30 bg-err/5 px-4 py-3 text-sm text-fg"
-    >
-      <Icon name="alert" className="mt-0.5 size-4 text-err" />
-      <span>{message}</span>
-    </div>
-  );
-}
-
 async function Actions() {
   const session = await getSession();
   if (!session) return <LoggedOutActions />;
@@ -129,7 +100,7 @@ async function Actions() {
         Abrir o painel
         <Icon name="arrow" />
       </Link>
-      <span className="text-sm text-fg-3">Você está como @{session.username}</span>
+      <span className="text-sm text-fg-3">Você entrou como {session.email}</span>
     </div>
   );
 }
@@ -137,14 +108,10 @@ async function Actions() {
 function LoggedOutActions() {
   return (
     <div className="mt-8 flex flex-wrap items-center gap-2.5">
-      <a href="/api/auth/instagram" className="btn btn-solid">
-        <Icon name="instagram" />
-        Entrar com Instagram
-      </a>
-      <span className="inline-flex items-center gap-1.5 text-sm text-fg-3">
-        <Icon name="lock" className="size-3.5" />
-        Login oficial da Meta
-      </span>
+      <Link href="/entrar" className="btn btn-solid">
+        Entrar
+        <Icon name="arrow" />
+      </Link>
     </div>
   );
 }

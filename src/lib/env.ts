@@ -64,7 +64,15 @@ export const env = {
   get cronSecret() {
     return required("CRON_SECRET");
   },
-  /** @ que podem entrar no painel, em minúsculas e sem @. */
+  /** E-mail de quem entra no painel. */
+  get adminEmail() {
+    return required("ADMIN_EMAIL").toLowerCase();
+  },
+  /** Hash scrypt da senha do painel (npm run senha -- "senha"). */
+  get adminPasswordHash() {
+    return required("ADMIN_PASSWORD_HASH");
+  },
+  /** @ que podem ser conectados, em minúsculas e sem @. */
   get allowedUsernames(): string[] {
     return (process.env.ALLOWED_IG_USERNAMES ?? "")
       .split(",")

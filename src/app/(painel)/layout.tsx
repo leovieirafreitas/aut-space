@@ -16,7 +16,7 @@ export default function PanelLayout({ children }: { children: ReactNode }) {
   );
 }
 
-/** Menu lateral com a foto e o @ da conta do Instagram que entrou. */
+/** Menu lateral com a foto e o @ da conta do Instagram conectada (e o e-mail de quem entrou). */
 async function SidebarWithProfile() {
   const session = await getSession();
   let profile: SidebarProfile = null;
@@ -24,9 +24,11 @@ async function SidebarWithProfile() {
     const { data } = await db()
       .from("accounts")
       .select("username, profile_picture_url")
-      .eq("ig_user_id", session.igUserId)
+      .neq("status", "expired")
+      .order("connected_at", { ascending: true })
+      .limit(1)
       .maybeSingle<{ username: string; profile_picture_url: string | null }>();
-    profile = { username: data?.username ?? session.username, pictureUrl: data?.profile_picture_url ?? null };
+    profile = { email: session.email, username: data?.username ?? null, pictureUrl: data?.profile_picture_url ?? null };
   }
   return <Sidebar profile={profile} />;
 }

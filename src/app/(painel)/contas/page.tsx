@@ -11,6 +11,20 @@ import { daysUntil, formatCount, formatDate } from "@/lib/format";
 
 export const metadata: Metadata = { title: "Contas" };
 
+const CONNECT_ERRORS: Record<string, string> = {
+  negado: "Você cancelou o login no Instagram. Tente de novo quando quiser.",
+  meta: "A Meta recusou o login. Confira se a conta é profissional e se você tem uma função no app (admin ou testador).",
+  estado: "O login expirou ou começou em outra aba. Comece de novo por aqui.",
+  codigo: "A Meta não devolveu o código de acesso. Tente de novo.",
+  troca:
+    "Não deu para trocar o código pelo token. Confira o App ID, a chave secreta, o ID da configuração e a URL de retorno no painel da Meta.",
+  sem_conta: "Nenhuma conta do Instagram foi compartilhada no login. Conecte de novo e marque as contas.",
+  nao_permitida: "Nenhuma das contas escolhidas está na lista de contas que podem entrar (ALLOWED_IG_USERNAMES).",
+  banco: "O Instagram deixou entrar, mas a conta não foi salva no Supabase. A migration já rodou?",
+  config: "Falta configurar o app. Preencha o .env.local seguindo o README.",
+};
+
+
 export default function AccountsPage(props: PageProps<"/contas">) {
   return (
     <>
@@ -33,9 +47,10 @@ export default function AccountsPage(props: PageProps<"/contas">) {
 
 async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["searchParams"] }) {
   const session = await getSession();
-  if (!session) redirect("/");
+  if (!session) redirect("/entrar");
 
-  const { conectada } = await searchParams;
+  const { conectada, erro } = await searchParams;
+  const connectError = typeof erro === "string" ? CONNECT_ERRORS[erro] : undefined;
   const connectedNow = Number(conectada) || 0;
 
   const result = await loadAccounts();
@@ -50,6 +65,11 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
 
   return (
     <>
+      {connectError && (
+        <Notice tone="err" icon="alert" className="mb-4">
+          {connectError}
+        </Notice>
+      )}
       {connectedNow > 0 && (
         <Notice tone="ok" icon="check" className="mb-4">
           {connectedNow === 1 ? "Conta conectada." : `${connectedNow} contas conectadas.`} O token já está salvo,
@@ -69,7 +89,7 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
         <ul className="grid gap-4 lg:grid-cols-2">
           {accounts.map((account) => (
             <li key={account.id}>
-              <AccountCard account={account} now={now} isYou={account.igUserId === session.igUserId} />
+              <AccountCard account={account} now={now} isYou={false} />
             </li>
           ))}
         </ul>

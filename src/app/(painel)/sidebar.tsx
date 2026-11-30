@@ -6,7 +6,7 @@ import { usePathname } from "next/navigation";
 import { Brand } from "@/components/brand";
 import { Icon, type IconName } from "@/components/icons";
 
-export type SidebarProfile = { username: string; pictureUrl: string | null } | null;
+export type SidebarProfile = { email: string; username: string | null; pictureUrl: string | null } | null;
 
 type NavItem = { label: string; href: string; icon: IconName; hint?: string };
 type NavGroup = { title: string; items: NavItem[] };
@@ -98,8 +98,8 @@ export function Sidebar({ profile }: { profile: SidebarProfile }) {
             <div className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5">
               <Avatar profile={profile} />
               <div className="min-w-0 flex-1">
-                <p className="truncate text-[13px] font-medium">@{profile.username}</p>
-                <p className="truncate text-[11.5px] text-fg-3">Instagram conectado</p>
+                <p className="truncate text-[13px] font-medium">{profile.username ? `@${profile.username}` : "Instagram não conectado"}</p>
+                <p className="truncate text-[11.5px] text-fg-3">{profile.email}</p>
               </div>
               <form action="/api/auth/logout" method="post">
                 <button type="submit" className="btn btn-ghost btn-sm" title="Sair" aria-label="Sair">
@@ -131,7 +131,7 @@ function Avatar({ profile }: { profile: NonNullable<SidebarProfile> }) {
           className="size-full object-cover"
         />
       ) : (
-        profile.username.slice(0, 2).toUpperCase()
+        (profile.username ?? profile.email ?? "?").slice(0, 2).toUpperCase()
       )}
     </span>
   );

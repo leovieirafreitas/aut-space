@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "dev:https": "next dev --experimental-https",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "senha": "npx --yes tsx scripts/hash-password.mts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",

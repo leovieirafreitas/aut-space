@@ -10,7 +10,7 @@ import {
   InstagramApiError,
 } from "@/lib/instagram";
 import { saveConnectedAccount } from "@/lib/accounts";
-import { OAUTH_STATE_COOKIE, SESSION_COOKIE, sealSession, sessionCookieOptions } from "@/lib/session";
+import { OAUTH_STATE_COOKIE, SESSION_COOKIE, unsealSession } from "@/lib/session";
 
 /**
  * Volta da Meta depois do login unificado:
@@ -20,11 +20,16 @@ import { OAUTH_STATE_COOKIE, SESSION_COOKIE, sealSession, sessionCookieOptions }
 export async function GET(request: NextRequest) {
   const params = request.nextUrl.searchParams;
 
+  // Só quem já entrou no painel (e-mail e senha) pode conectar um Instagram.
+  if (!unsealSession(request.cookies.get(SESSION_COOKIE)?.value)) {
+    return NextResponse.redirect(new URL("/entrar", request.url));
+  }
+
   const fail = (code: string, detail?: unknown) => {
     if (detail) {
       console.error(`[auth] falha no login (${code}):`, detail instanceof Error ? detail.message : detail);
     }
-    const response = NextResponse.redirect(new URL(`/?erro=${code}`, request.url));
+    const response = NextResponse.redirect(new URL(`/contas?erro=${code}`, request.url));
     response.cookies.delete({ name: OAUTH_STATE_COOKIE, path: "/api/auth/instagram" });
     return response;
   };
@@ -79,11 +84,6 @@ export async function GET(request: NextRequest) {
 
     const response = NextResponse.redirect(new URL(`/contas?conectada=${permitted.length}`, request.url));
     response.cookies.delete({ name: OAUTH_STATE_COOKIE, path: "/api/auth/instagram" });
-    response.cookies.set(
-      SESSION_COOKIE,
-      sealSession({ igUserId: permitted[0].igUserId, username: permitted[0].username }),
-      sessionCookieOptions(),
-    );
     return response;
   } catch (err) {
     return fail(err instanceof InstagramApiError ? "troca" : "config", err);
