@@ -1,21 +1,22 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { db } from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
-import { uploadContainerChunk } from "@/lib/instagram";
+import { env } from "@/lib/env";
+import { forwardStoredVideo } from "@/lib/instagram";
 import { SESSION_COOKIE, unsealSession } from "@/lib/session";
 import { verifyUploadTicket } from "@/lib/upload-ticket";
 
-export const maxDuration = 60;
+export const maxDuration = 300;
 
-/** Cada pedaço cabe no limite de corpo da Vercel (4,5 MB). */
-const MAX_CHUNK = 4 * 1024 * 1024;
 const MAX_FILE = 1024 * 1024 * 1024; // 1 GB, o teto da Meta para Reels
+const MAX_PART = 50 * 1024 * 1024;
 
 /**
- * Recebe um pedaço do vídeo do navegador e repassa direto para a Meta (upload retomável).
- * O arquivo não fica guardado no Aut Space, e o token do Instagram nunca vai para o navegador.
+ * Manda para a Meta um vídeo que já está guardado em partes no nosso armazenamento.
+ * Tudo sai deste único processo, pela mesma conexão: a Meta não junta pedaços que chegam por caminhos diferentes.
+ * Se o tempo acabar antes do fim, devolve { complete: false } e quem chamou chama de novo.
  */
-export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/upload/[containerId]">) {
+export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/forward/[containerId]">) {
   const { containerId } = await ctx.params;
   // Entra quem está logado no painel, ou quem tem o bilhete temporário daquele envio (Claude pelo MCP).
   const hasSession = Boolean(unsealSession(request.cookies.get(SESSION_COOKIE)?.value));
@@ -23,22 +24,28 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
   if (!hasSession && !hasTicket) {
     return NextResponse.json({ error: "Sem permissão: sessão expirada ou bilhete de envio inválido." }, { status: 401 });
   }
-  // Com sessão (cookie), só aceita chamada vinda do próprio painel.
   const origin = request.headers.get("origin");
   if (!hasTicket && origin && origin !== request.nextUrl.origin) {
     return NextResponse.json({ error: "Origem não permitida." }, { status: 403 });
   }
 
-  const offset = Number(request.headers.get("x-offset"));
-  const fileSize = Number(request.headers.get("x-file-size"));
-  if (!/^\d{5,30}$/.test(containerId) || !Number.isInteger(offset) || !Number.isInteger(fileSize) || offset < 0 || fileSize <= 0 || fileSize > MAX_FILE) {
-    return NextResponse.json({ error: "Pedido inválido." }, { status: 400 });
-  }
-
-  const chunk = await request.arrayBuffer();
-  if (chunk.byteLength === 0 || chunk.byteLength > MAX_CHUNK || offset + chunk.byteLength > fileSize) {
-    return NextResponse.json({ error: "Pedaço de tamanho inválido." }, { status: 400 });
-  }
+  const body = (await request.json().catch(() => null)) as { parts?: unknown; size?: unknown; partSize?: unknown } | null;
+  const parts = Array.isArray(body?.parts) ? (body.parts as unknown[]).filter((p): p is string => typeof p === "string") : [];
+  const size = Number(body?.size);
+  const partSize = Number(body?.partSize);
+  const bucket = `${env.supabaseUrl}/storage/v1/object/public/posts/`;
+  const valid =
+    /^\d{5,30}$/.test(containerId) &&
+    Number.isInteger(size) &&
+    size > 0 &&
+    size <= MAX_FILE &&
+    Number.isInteger(partSize) &&
+    partSize > 0 &&
+    partSize <= MAX_PART &&
+    parts.length === Math.ceil(size / partSize) &&
+    // Só lê do nosso próprio armazenamento.
+    parts.every((p) => p.startsWith(bucket) && !p.includes(".."));
+  if (!valid) return NextResponse.json({ error: "Pedido inválido." }, { status: 400 });
 
   const { data: account } = await db()
     .from("accounts")
@@ -50,7 +57,14 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
   if (!account) return NextResponse.json({ error: "Nenhuma conta do Instagram conectada." }, { status: 400 });
 
   try {
-    const result = await uploadContainerChunk(decryptSecret(account.access_token_enc), containerId, chunk, offset, fileSize);
+    const result = await forwardStoredVideo(
+      decryptSecret(account.access_token_enc),
+      containerId,
+      parts,
+      partSize,
+      size,
+      Date.now() + 240_000,
+    );
     return NextResponse.json(result);
   } catch (err) {
     console.error("[agenda] envio para a Meta:", err instanceof Error ? err.message : err);

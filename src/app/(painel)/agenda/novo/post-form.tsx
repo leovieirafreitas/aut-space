@@ -15,7 +15,6 @@ const KINDS: { id: Kind; label: string; hint: string; accept: string; multiple: 
   { id: "STORIES", label: "Story", hint: "1 imagem ou 1 vídeo de até 50 MB", accept: "image/*,video/mp4,video/quicktime", multiple: false },
 ];
 
-const CHUNK = 3.5 * 1024 * 1024;
 const STORAGE_MAX = 50 * 1024 * 1024;
 const DIRECT_MAX_AHEAD = 20 * 60 * 60 * 1000;
 const mb = (bytes: number) => `${(bytes / 1024 / 1024).toLocaleString("pt-BR", { maximumFractionDigits: 1 })} MB`;
@@ -111,58 +110,50 @@ export function PostForm() {
     if (next === "STORIES") setFlowOn(false);
   }
 
-  /** Reel: o vídeo vai direto para a Meta, em pedaços. Nada fica guardado no Aut Space. */
-  async function uploadReelDirect(file: File): Promise<string> {
+  /**
+   * Reel: o arquivo sobe em partes para o nosso armazenamento e o servidor manda tudo para a Meta de uma vez
+   * (a Meta só junta pedaços que chegam pela mesma conexão). As partes ficam como prévia até o post sair.
+   */
+  async function uploadReelDirect(file: File): Promise<{ containerId: string; previewUrls: string[]; posterUrl: string | null }> {
     setProgress({ label: "Preparando o envio na Meta…", pct: 0 });
     const started = await startReelUploadAction(caption, true);
     if (!started.ok) throw new Error(started.error);
-    for (let offset = 0; offset < file.size; offset += CHUNK) {
-      const chunk = file.slice(offset, Math.min(offset + CHUNK, file.size));
-      let attempt = 0;
-      for (;;) {
-        const res = await fetch(`/api/agenda/upload/${started.containerId}`, {
-          method: "POST",
-          headers: { "x-offset": String(offset), "x-file-size": String(file.size), "content-type": "application/octet-stream" },
-          body: chunk,
-        }).catch(() => null);
-        if (res?.ok) break;
-        attempt++;
-        if (attempt >= 3) {
-          const detail = res ? ((await res.json().catch(() => null)) as { error?: string } | null)?.error : null;
-          throw new Error(detail ?? "A conexão caiu no meio do envio. Tente de novo.");
-        }
-        await new Promise((r) => setTimeout(r, 1500 * attempt));
-      }
-      setProgress({ label: "Enviando o vídeo para a Meta…", pct: Math.round((Math.min(offset + CHUNK, file.size) / file.size) * 100) });
+
+    const parts: string[] = [];
+    for (let offset = 0; offset < file.size; offset += PREVIEW_PART) {
+      setProgress({ label: "Enviando o vídeo…", pct: Math.round((offset / file.size) * 85) });
+      parts.push(await putToStorage(file.slice(offset, Math.min(offset + PREVIEW_PART, file.size)), "video/mp4"));
     }
-    return started.containerId;
+
+    setProgress({ label: "Entregando o vídeo para a Meta…", pct: 88 });
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(`/api/agenda/forward/${started.containerId}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ parts, size: file.size, partSize: PREVIEW_PART }),
+      }).catch(() => null);
+      const data = res ? ((await res.json().catch(() => null)) as { complete?: boolean; offset?: number; error?: string } | null) : null;
+      if (res?.ok && data?.complete) break;
+      if (res?.ok && data) {
+        // Ainda não terminou (vídeo muito grande): continua de onde parou.
+        setProgress({ label: "Entregando o vídeo para a Meta…", pct: 88 + Math.round(((data.offset ?? 0) / file.size) * 10) });
+        if (attempt < 12) continue;
+      }
+      if (attempt >= 2) throw new Error(data?.error ?? "A entrega para a Meta falhou. Tente de novo.");
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+
+    const poster = await capturePoster(file).catch(() => null);
+    const posterUrl = poster ? await putToStorage(poster, "image/jpeg").catch(() => null) : null;
+    return { containerId: started.containerId, previewUrls: parts, posterUrl };
   }
 
   async function putToStorage(body: Blob, mime: string): Promise<string> {
     const target = await createUploadTargetAction(mime, body.size);
     if (!target.ok) throw new Error(target.error);
     const res = await fetch(target.uploadUrl, { method: "PUT", headers: { "content-type": mime, "x-upsert": "false" }, body });
-    if (!res.ok) throw new Error("Não deu para guardar a prévia.");
+    if (!res.ok) throw new Error("Não deu para enviar o arquivo. Confira a conexão e tente de novo.");
     return target.publicUrl;
-  }
-
-  /**
-   * Cópia de prévia do Reel (para assistir na Agenda) e capa. Vai em partes de até 45 MB.
-   * Se falhar, o post segue sem prévia: o vídeo já está na Meta.
-   */
-  async function savePreview(file: File): Promise<{ previewUrls: string[]; posterUrl: string | null }> {
-    try {
-      const poster = await capturePoster(file);
-      const posterUrl = poster ? await putToStorage(poster, "image/jpeg") : null;
-      const previewUrls: string[] = [];
-      for (let offset = 0; offset < file.size; offset += PREVIEW_PART) {
-        setProgress({ label: "Guardando a prévia para assistir na Agenda…", pct: Math.round((offset / file.size) * 100) });
-        previewUrls.push(await putToStorage(file.slice(offset, Math.min(offset + PREVIEW_PART, file.size)), "video/mp4"));
-      }
-      return { previewUrls, posterUrl };
-    } catch {
-      return { previewUrls: [], posterUrl: null };
-    }
   }
 
   /** Imagens e vídeos pequenos: ficam no nosso armazenamento até a publicação. */
@@ -205,9 +196,8 @@ export function PostForm() {
       const draft: PostDraft = { kind, caption, scheduledAt: scheduled ? scheduled.toISOString() : null, trigger };
       const farAhead = scheduled !== null && scheduled.getTime() - Date.now() > DIRECT_MAX_AHEAD;
       if (kind === "REELS" && !farAhead) {
-        draft.containerId = await uploadReelDirect(files[0]);
+        Object.assign(draft, await uploadReelDirect(files[0]));
         draft.fileName = files[0].name;
-        Object.assign(draft, await savePreview(files[0]));
       } else {
         if (kind === "REELS" && files[0].size > STORAGE_MAX) {
           throw new Error(
@@ -286,7 +276,8 @@ export function PostForm() {
         </button>
         {kind === "REELS" && (
           <p className="field-hint mt-2">
-            O vídeo vai direto para a Meta, sem ficar guardado no Aut Space. Vale para publicar agora ou nas próximas 20 horas.
+            O vídeo é entregue para a Meta assim que termina de subir. Vale para publicar agora ou nas próximas 20 horas. A
+            cópia usada na prévia é apagada quando o post sai.
           </p>
         )}
       </section>

@@ -443,6 +443,58 @@ export async function uploadContainerChunk(
   return { complete: true };
 }
 
+/** Quantos bytes do vídeo a Meta já tem (na conexão atual). */
+export async function getUploadOffset(token: string, containerId: string): Promise<number> {
+  const res = await fetch(`https://rupload.facebook.com/ig-api-upload/${env.graphVersion}/${containerId}`, {
+    headers: { Authorization: `OAuth ${token}` },
+    cache: "no-store",
+  });
+  const json = (await res.json().catch(() => ({}))) as { offset?: number };
+  return Number(json.offset) || 0;
+}
+
+/**
+ * Manda para a Meta um vídeo que está guardado em partes no nosso armazenamento.
+ * A Meta só junta pedaços que chegam pela MESMA conexão, então tudo sai daqui, de uma vez, em sequência:
+ * antes de cada pedaço perguntamos quantos bytes ela já tem e continuamos dali (se a conexão mudar, recomeça do zero).
+ */
+export async function forwardStoredVideo(
+  token: string,
+  containerId: string,
+  partUrls: string[],
+  partSize: number,
+  fileSize: number,
+  deadline: number,
+): Promise<{ complete: boolean; offset: number }> {
+  const CHUNK = 16 * 1024 * 1024;
+  let resets = 0;
+  let last = -1;
+  for (;;) {
+    const offset = await getUploadOffset(token, containerId);
+    if (offset >= fileSize) return { complete: true, offset };
+    if (offset < last && ++resets > 3) throw new InstagramApiError("A Meta perdeu o envio várias vezes. Tente de novo.", 502);
+    last = offset;
+    if (Date.now() > deadline) return { complete: false, offset };
+
+    // Lê do armazenamento só o trecho que falta (até 16 MB), sem passar do fim da parte.
+    const index = Math.floor(offset / partSize);
+    const inPart = offset - index * partSize;
+    const length = Math.min(CHUNK, partSize - inPart, fileSize - offset);
+    const stored = await fetch(partUrls[index], { headers: { Range: `bytes=${inPart}-${inPart + length - 1}` }, cache: "no-store" });
+    if (!stored.ok) throw new InstagramApiError(`Não deu para ler a parte ${index + 1} do vídeo guardado (${stored.status}).`, 502);
+    const chunk = new Uint8Array(await stored.arrayBuffer());
+    if (chunk.byteLength !== length) throw new InstagramApiError("Parte do vídeo com tamanho inesperado.", 502);
+
+    try {
+      const sent = await uploadContainerChunk(token, containerId, chunk, offset, fileSize);
+      if (sent.complete) return { complete: true, offset: fileSize };
+    } catch (err) {
+      // 412 = a Meta espera outro ponto de início: a próxima volta pergunta de novo e acerta.
+      if (!(err instanceof InstagramApiError) || err.status !== 412) throw err;
+    }
+  }
+}
+
 /** Andamento do container: FINISHED, IN_PROGRESS, ERROR, EXPIRED ou PUBLISHED. */
 export async function getContainerStatus(token: string, containerId: string) {
   const json = await graphGet(containerId, token, { fields: "status_code,status" });

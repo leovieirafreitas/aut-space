@@ -316,7 +316,7 @@ export const mcpHandler = createMcpHandler(
         description:
           "Use quando o vídeo do Reel é um ARQUIVO no computador (não um link). Cria o envio na Meta já com a legenda " +
           "e devolve um script Python pronto: rode o script com o caminho do arquivo para mandar o vídeo direto para a Meta " +
-          "em pedaços (sem link público) e guardar a prévia. Depois chame agendar_post com tipo reel e `envio`. " +
+          "(sem link público) e guardar a prévia. Depois chame agendar_post com tipo reel e `envio`. " +
           "A legenda fica definida aqui. O envio vale 2 horas para subir o arquivo e o post precisa sair em até 20 horas.",
         inputSchema: z.object({
           tamanho_bytes: z.number().int().min(1).max(1024 * 1024 * 1024),
@@ -339,32 +339,40 @@ export const mcpHandler = createMcpHandler(
             previews.push(await createUploadTarget("video/mp4", Math.min(PART, tamanho_bytes - offset)));
           }
           const config = {
-            upload: `${env.appUrl}/api/agenda/upload/${containerId}`,
+            forward: `${env.appUrl}/api/agenda/forward/${containerId}`,
             ticket: createUploadTicket(containerId),
             size: tamanho_bytes,
-            previews: previews.map((p) => p.uploadUrl),
+            part: PART,
+            uploads: previews.map((p) => p.uploadUrl),
+            parts: previews.map((p) => p.publicUrl),
           };
           const script = [
-            "import json, sys, urllib.request",
+            "import json, sys, urllib.request, urllib.error",
             `C = json.loads(${JSON.stringify(JSON.stringify(config))})`,
-            "path = sys.argv[1]; data = open(path, 'rb').read()",
-            "assert len(data) == C['size'], f'tamanho diferente: {len(data)} != {C[\"size\"]}'",
-            "CH = 3 * 1024 * 1024",
-            "for off in range(0, len(data), CH):",
-            "    req = urllib.request.Request(C['upload'], data=data[off:off+CH], method='POST', headers={'x-upload-ticket': C['ticket'], 'x-offset': str(off), 'x-file-size': str(len(data)), 'content-type': 'application/octet-stream'})",
-            "    print('meta', off, urllib.request.urlopen(req).read().decode())",
-            "P = 45 * 1024 * 1024",
-            "for i, url in enumerate(C['previews']):",
-            "    req = urllib.request.Request(url, data=data[i*P:(i+1)*P], method='PUT', headers={'content-type': 'video/mp4', 'x-upsert': 'false'})",
-            "    print('previa', i, urllib.request.urlopen(req).status)",
-            "print('ENVIO CONCLUIDO')",
+            "f = open(sys.argv[1], 'rb'); f.seek(0, 2); size = f.tell()",
+            "assert size == C['size'], f'tamanho diferente: {size} != {C[\"size\"]}'",
+            "for i, url in enumerate(C['uploads']):",
+            "    f.seek(i * C['part']); data = f.read(C['part'])",
+            "    req = urllib.request.Request(url, data=data, method='PUT', headers={'content-type': 'video/mp4', 'x-upsert': 'false'})",
+            "    print('parte', i + 1, 'de', len(C['uploads']), urllib.request.urlopen(req).status, flush=True)",
+            "body = json.dumps({'parts': C['parts'], 'size': C['size'], 'partSize': C['part']}).encode()",
+            "for tentativa in range(15):",
+            "    req = urllib.request.Request(C['forward'], data=body, method='POST', headers={'x-upload-ticket': C['ticket'], 'content-type': 'application/json'})",
+            "    try:",
+            "        r = json.loads(urllib.request.urlopen(req, timeout=320).read())",
+            "    except urllib.error.HTTPError as e:",
+            "        print('erro', e.code, e.read().decode()[:300], flush=True); r = {}",
+            "    print('meta', r, flush=True)",
+            "    if r.get('complete'): print('ENVIO CONCLUIDO'); break",
+            "else:",
+            "    sys.exit('ENVIO NAO CONCLUIDO')",
           ].join("\n");
           return json({
             container_id: containerId,
             previa: previews.map((p) => p.publicUrl),
             como_enviar:
               "Salve `script_python` num arquivo (ex.: enviar.py) e rode: python3 enviar.py /caminho/do/video.mp4 . " +
-              "A última parte deve responder {\"complete\":true} e o script termina com ENVIO CONCLUIDO. " +
+              "Ele sobe o arquivo em partes e entrega para a Meta; termina com ENVIO CONCLUIDO. " +
               "Depois chame agendar_post com tipo \"reel\" e envio = { container_id, previa } (sem midias).",
             script_python: script,
           });
