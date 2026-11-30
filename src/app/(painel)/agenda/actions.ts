@@ -8,13 +8,13 @@ import {
   createScheduledPost,
   createUploadTarget,
   deleteResolvedPosts,
+  isOurUrl,
   type MediaInput,
   type NewPost,
   type PostKind,
 } from "@/lib/agenda";
 import { db } from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
-import { env } from "@/lib/env";
 import { createMediaContainer, getContainerStatus } from "@/lib/instagram";
 
 export async function cancelPostAction(formData: FormData) {
@@ -64,7 +64,7 @@ export async function startReelUploadAction(
       caption,
       share_to_feed: shareToFeed,
       // Capa escolhida: só aceita arquivo do nosso próprio armazenamento.
-      ...(coverUrl && coverUrl.startsWith(`${env.supabaseUrl}/storage/v1/object/public/posts/`) ? { cover_url: coverUrl } : {}),
+      ...(coverUrl && isOurUrl(coverUrl) ? { cover_url: coverUrl } : {}),
     });
     return { ok: true, containerId };
   } catch (err) {
@@ -73,7 +73,7 @@ export async function startReelUploadAction(
 }
 
 /** Endereço para o navegador mandar uma imagem ou um vídeo pequeno para o nosso armazenamento. */
-export async function createUploadTargetAction(mime: string, size: number): Promise<Result<{ uploadUrl: string; publicUrl: string }>> {
+export async function createUploadTargetAction(mime: string, size: number): Promise<Result<{ uploadUrl: string; publicUrl: string; storage: "r2" | "supabase" }>> {
   await requireSession();
   try {
     return { ok: true, ...(await createUploadTarget(mime, size)) };

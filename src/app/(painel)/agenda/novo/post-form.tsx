@@ -9,7 +9,7 @@ type Kind = "REELS" | "IMAGE" | "CAROUSEL" | "STORIES";
 type FlowTemplate = "link" | "follow_gate";
 
 const KINDS: { id: Kind; label: string; hint: string; accept: string; multiple: boolean }[] = [
-  { id: "REELS", label: "Reel", hint: "1 vídeo (MP4 ou MOV), até 1 GB", accept: "video/mp4,video/quicktime", multiple: false },
+  { id: "REELS", label: "Reel", hint: "1 vídeo (MP4 ou MOV), até 1 GB, inclusive 4K", accept: "video/mp4,video/quicktime", multiple: false },
   { id: "IMAGE", label: "Foto", hint: "1 imagem", accept: "image/*", multiple: false },
   { id: "CAROUSEL", label: "Carrossel", hint: "2 a 10 imagens ou vídeos de até 50 MB", accept: "image/*,video/mp4,video/quicktime", multiple: true },
   { id: "STORIES", label: "Story", hint: "1 imagem ou 1 vídeo de até 50 MB", accept: "image/*,video/mp4,video/quicktime", multiple: false },
@@ -80,7 +80,21 @@ function localInputValue(date: Date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export function PostForm() {
+/** PUT com barra de progresso (o fetch não informa quanto já subiu). */
+function putWithProgress(url: string, body: Blob, mime: string, onProgress: (fraction: number) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("content-type", mime);
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`O armazenamento recusou o arquivo (${xhr.status}).`)));
+    xhr.onerror = () => reject(new Error("A conexão caiu no meio do envio. Tente de novo."));
+    xhr.send(body);
+  });
+}
+
+/** `largeUploads`: o armazenamento grande (R2) está ligado, então vídeo de qualquer tamanho sobe num envio só. */
+export function PostForm({ largeUploads = false }: { largeUploads?: boolean }) {
   const router = useRouter();
   const fileInput = useRef<HTMLInputElement>(null);
   const [kind, setKind] = useState<Kind>("REELS");
@@ -180,12 +194,12 @@ export function PostForm() {
     const isVideo = file.type.startsWith("video/");
     const body: Blob = isVideo ? file : await toJpeg(file);
     const mime = isVideo ? (file.type === "video/quicktime" ? "video/quicktime" : "video/mp4") : "image/jpeg";
-    if (body.size > STORAGE_MAX) throw new Error(`“${file.name}” tem ${mb(body.size)}. Aqui o limite é 50 MB por arquivo.`);
-    setProgress({ label: `Enviando ${index + 1} de ${count}…`, pct: Math.round((index / count) * 100) });
+    if (!largeUploads && body.size > STORAGE_MAX) throw new Error(`“${file.name}” tem ${mb(body.size)}. Aqui o limite é 50 MB por arquivo.`);
+    const label = count > 1 ? `Enviando ${index + 1} de ${count}…` : "Enviando o arquivo…";
+    setProgress({ label, pct: Math.round((index / count) * 100) });
     const target = await createUploadTargetAction(mime, body.size);
     if (!target.ok) throw new Error(target.error);
-    const res = await fetch(target.uploadUrl, { method: "PUT", headers: { "content-type": mime, "x-upsert": "false" }, body });
-    if (!res.ok) throw new Error(`Não deu para enviar “${file.name}”.`);
+    await putWithProgress(target.uploadUrl, body, mime, (f) => setProgress({ label, pct: Math.round(((index + f) / count) * 100) }));
     return { url: target.publicUrl, type: isVideo ? "video" : "image" };
   }
 
@@ -214,11 +228,12 @@ export function PostForm() {
     try {
       const draft: PostDraft = { kind, caption, scheduledAt: scheduled ? scheduled.toISOString() : null, trigger };
       const farAhead = scheduled !== null && scheduled.getTime() - Date.now() > DIRECT_MAX_AHEAD;
-      if (kind === "REELS" && !farAhead) {
+      // Com o armazenamento grande, o Reel sobe de uma vez e a Meta baixa pelo link (qualquer tamanho, qualquer data).
+      if (kind === "REELS" && !farAhead && !largeUploads) {
         Object.assign(draft, await uploadReelDirect(files[0]));
         draft.fileName = files[0].name;
       } else {
-        if (kind === "REELS" && files[0].size > STORAGE_MAX) {
+        if (kind === "REELS" && !largeUploads && files[0].size > STORAGE_MAX) {
           throw new Error(
             `Esse vídeo tem ${mb(files[0].size)}. Para agendar com mais de 20 horas de antecedência o limite é 50 MB. ` +
               "Agende para as próximas 20 horas (aí o vídeo vai direto para a Meta, sem limite de 50 MB) ou use um arquivo menor.",
@@ -227,6 +242,11 @@ export function PostForm() {
         draft.media = [];
         for (let i = 0; i < files.length; i++) draft.media.push(await uploadToStorage(files[i], i, files.length));
         if (kind === "REELS" && cover) draft.media[0].cover = await putToStorage(await toJpeg(cover), "image/jpeg");
+        if (kind === "REELS" && !cover) {
+          // Sem capa escolhida: um quadro do vídeo vira a miniatura na Agenda.
+          const frame = await capturePoster(files[0]).catch(() => null);
+          if (frame) draft.media[0].poster = await putToStorage(frame, "image/jpeg").catch(() => null);
+        }
       }
       setProgress({ label: "Salvando na Agenda…", pct: 100 });
       const created = await createPostAction(draft);
@@ -332,7 +352,7 @@ export function PostForm() {
             </div>
           </div>
         )}
-        {kind === "REELS" && (
+        {kind === "REELS" && !largeUploads && (
           <p className="field-hint mt-2">
             O vídeo é entregue para a Meta assim que termina de subir e não fica guardado no Aut Space. A Meta guarda por 24
             horas, então vale para publicar agora ou nas próximas 20 horas.

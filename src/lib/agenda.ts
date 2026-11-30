@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { db } from "./db";
 import { parseKeywords } from "./matching";
 import type { PostTrigger } from "./publisher";
+import { deleteR2Objects, presignR2, r2Enabled, r2KeyFromUrl, r2PublicUrl, R2_MAX_BYTES } from "./r2";
 
 /* Agenda (Fase 2): criar, listar e cancelar posts agendados. O publicador (publisher.ts) faz o resto. */
 
@@ -95,6 +96,22 @@ export async function mirrorMedia(m: MediaInput): Promise<{ path: string; url: s
 /** Container da Meta vale 24 h: envio direto só para publicar agora ou nas próximas 20 h. */
 export const DIRECT_UPLOAD_MAX_AHEAD_MS = 20 * 60 * 60 * 1000;
 const OUR_BUCKET = "/storage/v1/object/public/posts/";
+/** O endereço é de um arquivo nosso (Supabase ou R2)? */
+export const isOurUrl = (url: string | null | undefined) => Boolean(url && (url.includes(OUR_BUCKET) || r2KeyFromUrl(url)));
+
+/** Apaga arquivos nossos pelos endereços, onde quer que estejam (Supabase ou R2). */
+async function deleteStoredUrls(urls: (string | null | undefined)[]) {
+  const supabase = new Set<string>();
+  const r2 = new Set<string>();
+  for (const url of urls) {
+    const key = r2KeyFromUrl(url);
+    if (key) r2.add(key);
+    const path = storedPath(url);
+    if (path) supabase.add(path);
+  }
+  if (supabase.size > 0) await db().storage.from("posts").remove([...supabase]);
+  if (r2.size > 0) await deleteR2Objects([...r2]);
+}
 
 /** Confere as regras do Instagram e devolve o erro em português, ou null se está tudo certo. */
 export function validatePost(post: NewPost): string | null {
@@ -152,9 +169,13 @@ export async function createScheduledPost(post: NewPost): Promise<{ id: string; 
   const media = await Promise.all(
     post.media.map(async (m) => {
       // A capa do Reel também serve de miniatura na Agenda.
-      const extra = m.cover ? { cover: m.cover, poster: m.cover } : {};
-      if (m.url.includes(OUR_BUCKET)) {
-        return { path: m.url.split(OUR_BUCKET)[1] ?? null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg", ...extra };
+      const extra = m.cover
+        ? { cover: m.cover, poster: m.cover }
+        : m.poster && isOurUrl(m.poster)
+          ? { poster: m.poster }
+          : {};
+      if (isOurUrl(m.url)) {
+        return { path: storedPath(m.url) ?? r2KeyFromUrl(m.url), url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg", ...extra };
       }
       const copy = await mirrorMedia(m);
       return copy
@@ -244,14 +265,11 @@ function storedPath(url: string | null | undefined): string | null {
  * Só a capa (um JPEG pequeno) fica, para o histórico continuar com a miniatura.
  */
 export async function removePreviewFiles(media: unknown) {
-  const paths = new Set<string>();
+  const urls: (string | undefined)[] = [];
   for (const m of (Array.isArray(media) ? media : []) as { url?: string; preview?: string[] }[]) {
-    for (const url of [m.url, ...(m.preview ?? [])]) {
-      const path = storedPath(url);
-      if (path) paths.add(path);
-    }
+    urls.push(m.url, ...(m.preview ?? []));
   }
-  if (paths.size > 0) await db().storage.from("posts").remove([...paths]);
+  await deleteStoredUrls(urls);
 }
 
 /**
@@ -331,7 +349,7 @@ export async function createDirectReel(input: {
   trigger?: NewPost["trigger"];
 }): Promise<{ id: string; scheduledAt: string }> {
   // Prévia e capa só valem se estiverem no nosso armazenamento.
-  const ours = (url: string) => url.startsWith("https://") && url.includes(OUR_BUCKET);
+  const ours = (url: string) => url.startsWith("https://") && isOurUrl(url);
   const preview = (input.previewUrls ?? []).filter(ours).slice(0, 25);
   const poster = input.posterUrl && ours(input.posterUrl) ? input.posterUrl : null;
   const when = input.scheduledAt ?? new Date();
@@ -374,15 +392,25 @@ export async function createDirectReel(input: {
   return { id: data.id, scheduledAt };
 }
 
-/** Endereço assinado para o navegador mandar um arquivo (até 50 MB) direto para o nosso armazenamento. */
-export async function createUploadTarget(mime: string, size: number): Promise<{ uploadUrl: string; publicUrl: string }> {
+/**
+ * Endereço assinado para o navegador (ou o Claude) mandar um arquivo direto para o armazenamento.
+ * Com o R2 ligado: vídeo de qualquer tamanho até 5 GB, num envio só. Sem o R2: Supabase, até 50 MB.
+ */
+export async function createUploadTarget(
+  mime: string,
+  size: number,
+): Promise<{ uploadUrl: string; publicUrl: string; storage: "r2" | "supabase" }> {
   const ext = MIME_EXT[mime];
   if (!ext) throw new Error("Formato não aceito. Use imagem JPEG ou vídeo MP4/MOV.");
+  const name = `painel/${new Date().toISOString().slice(0, 10)}/${randomBytes(16).toString("hex")}.${ext}`;
+  if (r2Enabled()) {
+    if (size <= 0 || size > R2_MAX_BYTES) throw new Error("O arquivo passa de 5 GB.");
+    return { uploadUrl: presignR2("PUT", name, 2 * 60 * 60), publicUrl: r2PublicUrl(name), storage: "r2" };
+  }
   if (size <= 0 || size > MAX_BYTES) throw new Error("O arquivo passa de 50 MB.");
-  const path = `painel/${new Date().toISOString().slice(0, 10)}/${randomBytes(16).toString("hex")}.${ext}`;
-  const { data, error } = await db().storage.from("posts").createSignedUploadUrl(path);
+  const { data, error } = await db().storage.from("posts").createSignedUploadUrl(name);
   if (error || !data) throw new Error(`Armazenamento: ${error?.message ?? "sem resposta"}`);
-  return { uploadUrl: data.signedUrl, publicUrl: db().storage.from("posts").getPublicUrl(path).data.publicUrl };
+  return { uploadUrl: data.signedUrl, publicUrl: db().storage.from("posts").getPublicUrl(name).data.publicUrl, storage: "supabase" };
 }
 
 /**
@@ -394,14 +422,11 @@ export async function deleteResolvedPosts(accountId: string, id?: string): Promi
   query = id ? query.eq("id", id).in("status", ["canceled", "failed", "published"]) : query.eq("status", "canceled");
   const { data, error } = await query.select("media");
   if (error) throw new Error(`Supabase: ${error.message}`);
-  const posters: string[] = [];
+  const posters: (string | null | undefined)[] = [];
   for (const row of data ?? []) {
     await removePreviewFiles(row.media).catch(() => {});
-    for (const m of (Array.isArray(row.media) ? row.media : []) as { poster?: string | null }[]) {
-      const path = storedPath(m.poster);
-      if (path) posters.push(path);
-    }
+    for (const m of (Array.isArray(row.media) ? row.media : []) as { poster?: string | null }[]) posters.push(m.poster);
   }
-  if (posters.length > 0) await db().storage.from("posts").remove(posters).catch(() => {});
+  await deleteStoredUrls(posters).catch(() => {});
   return (data ?? []).length;
 }

@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import { PageHeader } from "@/components/page-header";
 import { requireSession } from "@/lib/auth";
+import { r2Enabled } from "@/lib/r2";
 import { PostForm } from "./post-form";
 
 export const metadata: Metadata = { title: "Novo post" };
@@ -23,5 +24,5 @@ export default function NewPostPage() {
 
 async function Guarded() {
   await requireSession();
-  return <PostForm />;
+  return <PostForm largeUploads={r2Enabled()} />;
 }

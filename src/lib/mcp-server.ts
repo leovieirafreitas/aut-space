@@ -26,6 +26,7 @@ import {
 import { decryptSecret } from "./crypto";
 import { env } from "./env";
 import { createMediaContainer, getContainerStatus } from "./instagram";
+import { r2Enabled } from "./r2";
 import { createUploadTicket } from "./upload-ticket";
 import { formatDateTime } from "./format";
 import { getAccountTimeZone, parseLocalDateTime } from "./timezone";
@@ -339,9 +340,9 @@ export const mcpHandler = createMcpHandler(
         title: "Preparar envio de vídeo do computador",
         description:
           "Use quando o vídeo do Reel é um ARQUIVO no computador (não um link). Cria o envio na Meta já com a legenda " +
-          "e devolve um script Python pronto: rode o script com o caminho do arquivo para mandar o vídeo direto para a Meta " +
-          "(sem link público). O vídeo fica guardado na Meta, não no Aut Space. Depois chame agendar_post com tipo reel e `envio`. " +
-          "A legenda fica definida aqui. O envio vale 2 horas para subir o arquivo e o post precisa sair em até 20 horas.",
+          "e devolve como enviar (um comando curl, ou um script Python): siga o `como_enviar` da resposta para mandar o vídeo " +
+          "sem precisar de link público. Depois chame agendar_post como a resposta indicar. " +
+          "O envio vale 2 horas para subir o arquivo.",
         inputSchema: z.object({
           tamanho_bytes: z.number().int().min(1).max(1024 * 1024 * 1024),
           legenda: z.string().max(2200).optional(),
@@ -350,6 +351,22 @@ export const mcpHandler = createMcpHandler(
       },
       async ({ tamanho_bytes, legenda, capa_url }) => {
         if (capa_url && !capa_url.startsWith("https://")) return fail("A capa precisa estar em um endereço https público.");
+        // Armazenamento grande ligado: o arquivo sobe de uma vez e a Meta baixa pelo link. Sem limite de 20 horas.
+        if (r2Enabled()) {
+          try {
+            const target = await createUploadTarget("video/mp4", tamanho_bytes);
+            return json({
+              video_url: target.publicUrl,
+              comando: `curl -sS --fail -X PUT -H "content-type: video/mp4" --upload-file /caminho/do/video.mp4 "${target.uploadUrl}" && echo ENVIO CONCLUIDO`,
+              como_enviar:
+                "Rode o comando trocando o caminho do arquivo (o endereço vale 2 horas). Depois chame agendar_post com tipo " +
+                '"reel", midias = [{ url: video_url, tipo: "video" }], a legenda, a data e, se houver, capa_url e fluxo. ' +
+                "Não use `envio` neste caso. Pode agendar com qualquer antecedência; o arquivo é apagado depois de publicado.",
+            });
+          } catch (err) {
+            return fail(`Não deu para preparar o envio: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+          }
+        }
         const account = await firstAccountWithToken();
         if (!account) return fail("Nenhuma conta do Instagram conectada.");
         try {
