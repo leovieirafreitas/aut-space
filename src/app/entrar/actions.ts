@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
+import { loginGuard } from "@/lib/login-guard";
 import { verifyPassword } from "@/lib/password";
 import { SESSION_COOKIE, sealSession, sessionCookieOptions } from "@/lib/session";
 
@@ -17,6 +18,12 @@ export async function loginAction(_prev: LoginState, formData: FormData): Promis
   const password = String(formData.get("password") ?? "");
   if (!email || !password) return { error: "Preencha o e-mail e a senha.", email };
 
+  const guard = await loginGuard();
+  if (guard.blocked) {
+    await sleep(600);
+    return { error: "Muitas tentativas. Espere 15 minutos e tente de novo.", email };
+  }
+
   let ok = false;
   try {
     const sameEmail = safeEqual(email, env.adminEmail);
@@ -28,10 +35,12 @@ export async function loginAction(_prev: LoginState, formData: FormData): Promis
   }
 
   if (!ok) {
+    await guard.recordFailure();
     await sleep(600); // freia tentativas em sequência
     return { error: "E-mail ou senha incorretos.", email };
   }
 
+  await guard.recordSuccess();
   (await cookies()).set(SESSION_COOKIE, sealSession({ email }), sessionCookieOptions());
   redirect("/inicio");
 }
