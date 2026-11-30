@@ -10,7 +10,7 @@ export function RefreshButton({ label = "Atualizar dados" }: { label?: string })
     <form action={action} className="flex items-center gap-3">
       {state.error && <span className="text-[12.5px] text-err">{state.error}</span>}
       <button type="submit" className="btn btn-sm" disabled={pending}>
-        <Icon name="refresh" className={pending ? "animate-spin" : undefined} />
+        <Icon name="refresh" className={pending ? "size-4 animate-spin" : "size-4"} />
         {pending ? "Buscando na Meta…" : label}
       </button>
     </form>

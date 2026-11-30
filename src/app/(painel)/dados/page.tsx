@@ -279,6 +279,8 @@ function Delta({ value, prev }: { value: number; prev: number | undefined }) {
   if (prev == null || prev === 0) return null;
   const pct = Math.round(((value - prev) / prev) * 100);
   const up = pct >= 0;
+  // Período anterior quase vazio (ex.: conta nova): porcentagem gigante não diz nada.
+  if (pct > 999) return <span className="text-[12px] text-ok">↑ mais de 10x</span>;
   return (
     <span className={`text-[12px] tabular-nums ${up ? "text-ok" : "text-err"}`}>
       {up ? "↑" : "↓"} {Math.abs(pct).toLocaleString("pt-BR")}%
