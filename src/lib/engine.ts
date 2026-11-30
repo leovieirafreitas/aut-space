@@ -13,7 +13,7 @@ import {
   type InstagramComment,
   type LinkButton,
 } from "./instagram";
-import { findKeyword, renderTemplate } from "./matching";
+import { findKeyword, normalize, renderTemplate } from "./matching";
 
 /*
   Motor dos gatilhos (Fase 1). Roda a cada 10 segundos (pg_cron → /api/cron/run-automations):
@@ -57,6 +57,10 @@ const GATE_TEMPLATES = new Set(["follow_gate", "gift_followers"]);
 export const GATE_BUTTON = "Já segui ✅";
 const GATE_BUTTON_FALLBACK = '\n\nDepois de seguir, me responde "Já segui" aqui 👇';
 const isGate = (template: string) => GATE_TEMPLATES.has(template);
+/** Só o toque em "Já segui" (ou a pessoa escrevendo "segui") faz o sistema responder no portão. */
+const isGateTap = (text: string | null) => text != null && normalize(text).includes("segui");
+/** Depois do último "Já segui", confere se a pessoa seguiu por até 15 min (só leitura, nenhuma mensagem). */
+const GATE_CHECK_AFTER_TAP_MS = 15 * 60 * 1000;
 
 type AutomationRow = {
   id: string;
@@ -497,17 +501,26 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
 
     // Última mensagem de cada pessoa nas conversas recentes.
     const conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    // Último "Já segui" de cada pessoa. Qualquer outra mensagem dela é ignorada pelo portão.
     const lastFromPerson = new Map<string, { id: string; createdTime: string }>();
     for (const conversation of conversations) {
       for (const message of conversation.messages) {
         if (!message.fromId || message.fromId === account.ig_user_id) continue;
+        if (!isGateTap(message.text)) continue;
         if (!lastFromPerson.has(message.fromId)) lastFromPerson.set(message.fromId, message);
       }
     }
 
     for (const gate of gates) {
       // Trava a pessoa enquanto cuida dela: duas rodadas ao mesmo tempo nunca mandam a mesma mensagem.
-      if (!(await claimGate(gate.id))) continue;
+      const fresh = await claimGate(gate.id);
+      if (!fresh) continue;
+      // Relê depois de travar: outra rodada pode ter acabado de mandar o lembrete ou o link.
+      if (fresh.status !== "waiting_reply" && fresh.status !== "waiting_follow") {
+        await db().from("follow_gates").update({ locked_until: null }).eq("id", gate.id);
+        continue;
+      }
+      Object.assign(gate, fresh);
       try {
         const update: Record<string, unknown> = { locked_until: null };
         let lastMessageId = gate.last_user_message_id;
@@ -522,8 +535,8 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
           update.last_user_message_at = new Date(latestAt).toISOString();
         }
 
-        // Sem resposta dela ainda (ou janela de 24h fechada): a Meta não deixa mandar nada.
-        if (!lastMessageId || now - lastMessageAt > MESSAGING_WINDOW) {
+        // Sem "Já segui" ainda, ou o último foi há mais de 15 min: não confere nem manda nada.
+        if (!lastMessageId || now - lastMessageAt > Math.min(MESSAGING_WINDOW, GATE_CHECK_AFTER_TAP_MS)) {
           await db().from("follow_gates").update(update).eq("id", gate.id);
           continue;
         }
@@ -567,7 +580,8 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
           // Espera alguns segundos antes do lembrete: a Meta às vezes demora para registrar o "seguir".
           if (
             gate.automations!.nudge_text &&
-            lastMessageId !== gate.nudged_message_id &&
+            // Um lembrete só por pessoa: se tocar de novo sem seguir, não recebe outro (evita bloqueio por spam).
+            !gate.nudged_message_id &&
             Date.now() - lastMessageAt > NUDGE_GRACE_MS
           ) {
             await sendMessage(token, account.ig_user_id, gate.commenter_id, renderTemplate(gate.automations!.nudge_text, vars), {
@@ -774,16 +788,20 @@ async function runFollowups(report: EngineReport, tokens: Map<string, string>, a
   }
 }
 
-async function claimGate(gateId: string): Promise<boolean> {
+type FreshGate = Pick<GateRow, "status" | "last_user_message_id" | "last_user_message_at" | "nudged_message_id" | "checks">;
+
+/** Trava a pessoa e devolve o estado atual dela (ou null se outra rodada já está cuidando). */
+async function claimGate(gateId: string): Promise<FreshGate | null> {
   const now = new Date();
   const { data, error } = await db()
     .from("follow_gates")
     .update({ locked_until: new Date(now.getTime() + 30_000).toISOString() })
     .eq("id", gateId)
     .or(`locked_until.is.null,locked_until.lt.${now.toISOString()}`)
-    .select("id");
+    .select("status, last_user_message_id, last_user_message_at, nudged_message_id, checks")
+    .returns<FreshGate[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
-  return (data ?? []).length > 0;
+  return data?.[0] ?? null;
 }
 
 /** Quantas respostas privadas a conta ainda pode mandar agora (janela móvel de 1 hora). */

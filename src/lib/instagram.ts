@@ -368,14 +368,14 @@ export type ConversationSummary = {
   updatedTime: string | null;
   participantIds: string[];
   /** Mensagens mais recentes (da mais nova para a mais velha), só id, data e autor. */
-  messages: { id: string; createdTime: string; fromId: string | null }[];
+  messages: { id: string; createdTime: string; fromId: string | null; text: string | null }[];
 };
 
 /** Conversas mais recentes do direct da conta, com os participantes e as últimas mensagens. */
 export async function listRecentConversations(token: string, igUserId: string, limit = 50): Promise<ConversationSummary[]> {
   const json = await graphGet(`${igUserId}/conversations`, token, {
     platform: "instagram",
-    fields: "id,updated_time,participants,messages.limit(5){id,created_time,from}",
+    fields: "id,updated_time,participants,messages.limit(5){id,created_time,from,message}",
     limit: String(limit),
   });
   return (Array.isArray(json.data) ? (json.data as Json[]) : []).map((c) => {
@@ -389,6 +389,7 @@ export async function listRecentConversations(token: string, igUserId: string, l
         id: String(m.id),
         createdTime: str(m.created_time) ?? "",
         fromId: (m.from as Json | undefined)?.id != null ? String((m.from as Json).id) : null,
+        text: str(m.message),
       })),
     };
   });
