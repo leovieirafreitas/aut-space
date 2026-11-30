@@ -46,6 +46,11 @@ const LOCK_MS = 55 * 1000;
 const MESSAGING_WINDOW = DAY - 5 * 60 * 1000;
 /** Portão aberto há mais de 7 dias sem seguir é encerrado. */
 const GATE_TTL = 7 * DAY;
+/** Depois do "Já segui", reconfere em silêncio por este tempo antes de mandar o lembrete. */
+const NUDGE_GRACE_MS = 8_000;
+/** Portões com movimento recente são conferidos a cada 2 s (fora isso, a cada 10 s). */
+const FAST_GATE_WINDOW = 30 * 60 * 1000;
+const FAST_GATE_INTERVAL = 2_000;
 
 const GATE_TEMPLATES = new Set(["follow_gate", "gift_followers"]);
 /** Botão de resposta rápida do portão. Tocar nele vira uma mensagem da pessoa na conversa. */
@@ -435,6 +440,7 @@ type GateRow = {
   id: string;
   automation_id: string;
   account_id: string;
+  comment_id: string;
   commenter_id: string;
   commenter_username: string | null;
   status: string;
@@ -465,7 +471,7 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
   let query = db()
     .from("follow_gates")
     .select(
-      "id, automation_id, account_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, created_at, automations(dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
+      "id, automation_id, account_id, comment_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, created_at, automations(dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
     )
     .in("status", ["waiting_reply", "waiting_follow"]);
   if (automationId) query = query.eq("automation_id", automationId);
@@ -535,6 +541,12 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
             last_error: null,
           });
           report.gateDelivered++;
+          // O comentário que abriu o portão passa a contar como direct enviado.
+          await db()
+            .from("automation_runs")
+            .update({ dm_status: "sent", dm_message_id: sent.messageId, dm_error: null })
+            .eq("automation_id", gate.automation_id)
+            .eq("comment_id", gate.comment_id);
           await db().rpc("record_contact", {
             p_account_id: accountId,
             p_ig_scoped_id: gate.commenter_id,
@@ -546,7 +558,12 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
         } else {
           update.status = "waiting_follow";
           // Um lembrete para cada resposta nova dela, nunca dois para a mesma.
-          if (gate.automations!.nudge_text && lastMessageId !== gate.nudged_message_id) {
+          // Espera alguns segundos antes do lembrete: a Meta às vezes demora para registrar o "seguir".
+          if (
+            gate.automations!.nudge_text &&
+            lastMessageId !== gate.nudged_message_id &&
+            Date.now() - lastMessageAt > NUDGE_GRACE_MS
+          ) {
             await sendMessage(token, account.ig_user_id, gate.commenter_id, renderTemplate(gate.automations!.nudge_text, vars), {
               buttons: [GATE_BUTTON],
             });
@@ -773,4 +790,31 @@ async function privateReplyBudget(accountId: string): Promise<number> {
     .gt("updated_at", new Date(Date.now() - 60 * 60 * 1000).toISOString());
   if (error) throw new Error(`Supabase: ${error.message}`);
   return Math.max(0, Math.min(MAX_DMS_PER_ACCOUNT_PER_RUN, MAX_PRIVATE_REPLIES_PER_HOUR - (count ?? 0)));
+}
+
+/**
+ * Conferência rápida do portão: enquanto houver alguém que comentou ou respondeu nos últimos 30 min,
+ * confere a cada 2 s até o prazo (a próxima rodada do cron continua depois).
+ */
+export async function watchFollowGates(deadline: number): Promise<number> {
+  const report = { gateDelivered: 0, gateNudged: 0, followups: 0, errors: [] } as unknown as EngineReport;
+  const tokens = new Map<string, string>();
+  let rounds = 0;
+  while (Date.now() + FAST_GATE_INTERVAL < deadline) {
+    const since = new Date(Date.now() - FAST_GATE_WINDOW).toISOString();
+    const { count } = await db()
+      .from("follow_gates")
+      .select("id", { count: "exact", head: true })
+      .in("status", ["waiting_reply", "waiting_follow"])
+      .or(`created_at.gt.${since},last_user_message_at.gt.${since}`);
+    if (!count) break;
+    await new Promise((r) => setTimeout(r, FAST_GATE_INTERVAL));
+    try {
+      await runFollowGates(report, tokens);
+    } catch (err) {
+      console.error("[portao rapido]", errorMessage(err));
+    }
+    rounds++;
+  }
+  return rounds;
 }

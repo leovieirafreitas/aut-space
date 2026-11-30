@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
-import { runAutomations } from "@/lib/engine";
+import { runAutomations, watchFollowGates } from "@/lib/engine";
 import { runPublisher } from "@/lib/publisher";
 
 export const maxDuration = 60;
@@ -12,6 +12,7 @@ export const maxDuration = 60;
  * A Agenda vem primeiro: um post publicado agora já sai com o gatilho ligado.
  */
 export async function GET(request: NextRequest) {
+  const startedAt = Date.now();
   const authorization = request.headers.get("authorization") ?? "";
 
   let expected: string;
@@ -38,7 +39,9 @@ export async function GET(request: NextRequest) {
     if (report.errors.length > 0 || report.failed > 0) {
       console.error("[gatilhos] execução com problemas:", { failed: report.failed, errors: report.errors });
     }
-    return NextResponse.json({ ...report, publisher });
+    // Até a próxima rodada (10 s), confere o "Já segui" a cada 2 s.
+    const fastGateRounds = await watchFollowGates(startedAt + 9_500);
+    return NextResponse.json({ ...report, publisher, fastGateRounds });
   } catch (err) {
     console.error("[gatilhos] erro:", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "falha ao rodar os gatilhos" }, { status: 500 });
