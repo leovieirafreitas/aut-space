@@ -7,6 +7,7 @@ import {
   createDirectReel,
   createScheduledPost,
   createUploadTarget,
+  deleteResolvedPosts,
   type MediaInput,
   type NewPost,
   type PostKind,
@@ -19,6 +20,15 @@ export async function cancelPostAction(formData: FormData) {
   await requireSession();
   const ok = await cancelScheduledPost(String(formData.get("id") ?? ""));
   redirect(`/agenda?${ok ? "cancelado=1" : "erro=cancelar"}`);
+}
+
+/** Exclui um post do histórico, ou todos os cancelados quando vem `todos=cancelados`. */
+export async function deletePostAction(formData: FormData) {
+  await requireSession();
+  const account = await firstAccount();
+  const all = formData.get("todos") === "cancelados";
+  const removed = await deleteResolvedPosts(account.id, all ? undefined : String(formData.get("id") ?? ""));
+  redirect(`/agenda?excluidos=${removed}`);
 }
 
 async function firstAccount() {

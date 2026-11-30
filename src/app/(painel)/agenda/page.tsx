@@ -9,7 +9,7 @@ import { requireSession } from "@/lib/auth";
 import { applyAccountTimeZone } from "@/lib/timezone";
 import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
-import { cancelPostAction } from "./actions";
+import { cancelPostAction, deletePostAction } from "./actions";
 import { PostPreview } from "./post-preview";
 
 export const metadata: Metadata = { title: "Agenda" };
@@ -68,6 +68,11 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
           Post cancelado. Ele não vai ser publicado.
         </Notice>
       )}
+      {typeof params.excluidos === "string" && (
+        <Notice tone="ok" icon="check">
+          {params.excluidos === "1" ? "1 post excluído do histórico." : `${params.excluidos} posts excluídos do histórico.`}
+        </Notice>
+      )}
       {params.erro === "cancelar" && (
         <Notice tone="warn" icon="alert">
           Não deu para cancelar: esse post já começou a ser publicado.
@@ -100,7 +105,18 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
 
       {history.length > 0 && (
         <section className="card overflow-hidden">
-          <h2 className="section-title border-b border-line px-5 py-3.5">Histórico</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3">
+            <h2 className="section-title">Histórico</h2>
+            {history.some((p) => p.status === "canceled") && (
+              <form action={deletePostAction}>
+                <input type="hidden" name="todos" value="cancelados" />
+                <button type="submit" className="btn btn-ghost btn-sm btn-danger">
+                  <Icon name="trash" />
+                  Excluir cancelados
+                </button>
+              </form>
+            )}
+          </div>
           <PostTable posts={history} tzLabel={tzLabel} />
         </section>
       )}
@@ -168,6 +184,14 @@ function PostTable({ posts, tzLabel }: { posts: ScheduledPost[]; tzLabel: string
                       <input type="hidden" name="id" value={p.id} />
                       <button type="submit" className="btn btn-ghost btn-sm btn-danger">
                         Cancelar
+                      </button>
+                    </form>
+                  )}
+                  {p.status !== "scheduled" && p.status !== "publishing" && (
+                    <form action={deletePostAction} className="inline-block">
+                      <input type="hidden" name="id" value={p.id} />
+                      <button type="submit" className="btn btn-ghost btn-sm btn-danger" title="Tira do histórico. Não apaga nada do Instagram.">
+                        Excluir
                       </button>
                     </form>
                   )}

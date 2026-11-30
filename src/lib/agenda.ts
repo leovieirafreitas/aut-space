@@ -374,3 +374,24 @@ export async function createUploadTarget(mime: string, size: number): Promise<{ 
   if (error || !data) throw new Error(`Armazenamento: ${error?.message ?? "sem resposta"}`);
   return { uploadUrl: data.signedUrl, publicUrl: db().storage.from("posts").getPublicUrl(path).data.publicUrl };
 }
+
+/**
+ * Exclui do histórico posts já resolvidos (cancelados, com falha ou publicados) e apaga a capa guardada.
+ * Sem `id`, exclui todos os cancelados. Nunca mexe em post que ainda vai sair nem no que já está no Instagram.
+ */
+export async function deleteResolvedPosts(accountId: string, id?: string): Promise<number> {
+  let query = db().from("scheduled_posts").delete().eq("account_id", accountId);
+  query = id ? query.eq("id", id).in("status", ["canceled", "failed", "published"]) : query.eq("status", "canceled");
+  const { data, error } = await query.select("media");
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  const posters: string[] = [];
+  for (const row of data ?? []) {
+    await removePreviewFiles(row.media).catch(() => {});
+    for (const m of (Array.isArray(row.media) ? row.media : []) as { poster?: string | null }[]) {
+      const path = storedPath(m.poster);
+      if (path) posters.push(path);
+    }
+  }
+  if (posters.length > 0) await db().storage.from("posts").remove(posters).catch(() => {});
+  return (data ?? []).length;
+}
