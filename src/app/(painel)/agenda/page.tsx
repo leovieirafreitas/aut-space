@@ -1,18 +1,169 @@
+import { Suspense } from "react";
+import Link from "next/link";
 import type { Metadata } from "next";
 import { Icon } from "@/components/icons";
+import { MediaThumb } from "@/components/media-thumb";
+import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
+import { listScheduledPosts, type ScheduledPost } from "@/lib/agenda";
+import { requireSession } from "@/lib/auth";
+import { db } from "@/lib/db";
+import { formatDateTime } from "@/lib/format";
+import { cancelPostAction } from "./actions";
 
 export const metadata: Metadata = { title: "Agenda" };
 
-export default function SchedulePage() {
+const KIND: Record<ScheduledPost["kind"], string> = { IMAGE: "Foto", CAROUSEL: "Carrossel", REELS: "Reel", STORIES: "Story" };
+const STATUS: Record<ScheduledPost["status"], { label: string; tone: string }> = {
+  scheduled: { label: "Agendado", tone: "status-info" },
+  publishing: { label: "Publicando", tone: "status-warn" },
+  published: { label: "Publicado", tone: "status-ok" },
+  failed: { label: "Falhou", tone: "status-err" },
+  canceled: { label: "Cancelado", tone: "" },
+};
+
+export default function SchedulePage(props: PageProps<"/agenda">) {
   return (
     <>
-      <PageHeader title="Agenda" description="Fotos, carrosséis e Reels publicados sozinhos na hora marcada." />
-      <div className="card grid place-items-center gap-2 px-6 py-14 text-center">
-        <Icon name="cal" className="size-7 text-fg-3" />
-        <p className="font-medium">Em construção</p>
-        <p className="max-w-[46ch] text-[13.5px] text-fg-3">O publicador já está pronto por trás; a tela de criar e o calendário chegam em seguida.</p>
-      </div>
+      <PageHeader title="Agenda" description="Fotos, carrosséis, Reels e stories publicados sozinhos na hora marcada." />
+      <Suspense fallback={<div className="card h-[260px] animate-pulse" />}>
+        <Content searchParams={props.searchParams} />
+      </Suspense>
     </>
+  );
+}
+
+async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["searchParams"] }) {
+  await requireSession();
+  const [params, account] = await Promise.all([
+    searchParams,
+    db()
+      .from("accounts")
+      .select("id")
+      .neq("status", "expired")
+      .order("connected_at", { ascending: true })
+      .limit(1)
+      .maybeSingle<{ id: string }>(),
+  ]);
+  const posts = account.data ? await listScheduledPosts(account.data.id, 50) : [];
+  const upcoming = posts.filter((p) => p.status === "scheduled" || p.status === "publishing");
+  const history = posts.filter((p) => p.status !== "scheduled" && p.status !== "publishing");
+
+  return (
+    <div className="grid gap-5">
+      {params.cancelado === "1" && (
+        <Notice tone="ok" icon="check">
+          Post cancelado. Ele não vai ser publicado.
+        </Notice>
+      )}
+      {params.erro === "cancelar" && (
+        <Notice tone="warn" icon="alert">
+          Não deu para cancelar: esse post já começou a ser publicado.
+        </Notice>
+      )}
+
+      <Notice tone="info" icon="layers">
+        Por enquanto os posts são agendados pelo Claude, com o conector do Aut Space (peça, por exemplo, “agenda este Reel para
+        amanhã às 18h”). Criar o post direto por esta tela chega em seguida.{" "}
+        <Link href="/integracoes" className="underline">
+          Ver Integrações
+        </Link>
+      </Notice>
+
+      <section className="card overflow-hidden">
+        <h2 className="section-title border-b border-line px-5 py-3.5">
+          Próximos <span className="ml-1 font-normal text-fg-3 tabular-nums">{upcoming.length}</span>
+        </h2>
+        {upcoming.length === 0 ? (
+          <div className="grid place-items-center gap-2 px-6 py-12 text-center">
+            <Icon name="cal" className="size-7 text-fg-3" />
+            <p className="font-medium">Nenhum post agendado</p>
+          </div>
+        ) : (
+          <PostTable posts={upcoming} />
+        )}
+      </section>
+
+      {history.length > 0 && (
+        <section className="card overflow-hidden">
+          <h2 className="section-title border-b border-line px-5 py-3.5">Histórico</h2>
+          <PostTable posts={history} />
+        </section>
+      )}
+    </div>
+  );
+}
+
+function PostTable({ posts }: { posts: ScheduledPost[] }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="table">
+        <thead>
+          <tr>
+            <th>Post</th>
+            <th>Quando</th>
+            <th>Fluxo</th>
+            <th>Status</th>
+            <th className="text-right">Ações</th>
+          </tr>
+        </thead>
+        <tbody>
+          {posts.map((p) => {
+            const first = p.media[0];
+            const status = STATUS[p.status];
+            return (
+              <tr key={p.id}>
+                <td className="min-w-[280px]">
+                  <div className="flex items-center gap-3">
+                    <MediaThumb src={first?.url ?? null} type={null} className="size-12" />
+                    <div className="min-w-0">
+                      <p className="line-clamp-1 max-w-[38ch] text-[13.5px]">{p.caption?.split("\n")[0] || "Sem legenda"}</p>
+                      <p className="text-[12px] text-fg-3">
+                        {KIND[p.kind]}
+                        {p.media.length > 1 ? ` · ${p.media.length} itens` : ""}
+                      </p>
+                    </div>
+                  </div>
+                </td>
+                <td className="whitespace-nowrap text-fg-2">{formatDateTime(new Date(p.publishedAt ?? p.scheduledAt))}</td>
+                <td className="text-fg-2">
+                  {p.automationId ? (
+                    <Link href={`/fluxos/${p.automationId}`} className="hover:text-fg">
+                      Ligado
+                    </Link>
+                  ) : p.hasTrigger ? (
+                    "Liga ao publicar"
+                  ) : (
+                    "—"
+                  )}
+                </td>
+                <td>
+                  <span className={`status ${status.tone}`}>{status.label}</span>
+                  {p.lastError && p.status === "failed" && (
+                    <p className="mt-1 max-w-[34ch] text-[12px] text-err">{p.lastError}</p>
+                  )}
+                </td>
+                <td className="text-right">
+                  {p.status === "scheduled" && (
+                    <form action={cancelPostAction}>
+                      <input type="hidden" name="id" value={p.id} />
+                      <button type="submit" className="btn btn-ghost btn-sm btn-danger">
+                        Cancelar
+                      </button>
+                    </form>
+                  )}
+                  {p.permalink && (
+                    <a href={p.permalink} target="_blank" rel="noreferrer" className="btn btn-ghost btn-sm">
+                      Ver no Instagram
+                      <Icon name="external" />
+                    </a>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }
