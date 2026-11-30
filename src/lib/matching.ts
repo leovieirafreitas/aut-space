@@ -26,16 +26,19 @@ export function findKeyword(comment: string, keywords: string[]): string | null 
   return null;
 }
 
-/** Limpa e deduplica a lista de palavras digitada no formulário ("QUERO, guia , Quero" → ["QUERO", "guia"]). */
+/**
+ * Limpa a lista de palavras digitada no formulário ("QUERO, guia., QUERO" → ["QUERO", "guia"]).
+ * Só tira repetidas idênticas: "QUERO" e "quero" ficam as duas, do jeito que a pessoa digitou
+ * (o disparo já ignora maiúscula, minúscula e acento).
+ */
 export function parseKeywords(input: string): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const raw of input.split(/[,\n]/)) {
     // Tira # e pontuação das pontas: "#QUERO!" e "quero." viram "QUERO" e "quero".
     const keyword = raw.trim().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-    const key = normalize(keyword);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
+    if (!normalize(keyword) || seen.has(keyword)) continue;
+    seen.add(keyword);
     result.push(keyword);
   }
   return result;

@@ -39,10 +39,13 @@ export function FlowForm({ template, account, media, edit }: Props) {
   // Palavras-chave como etiquetas: digita, Enter (ou vírgula) adiciona.
   const [tags, setTags] = useState<string[]>(() => parseKeywords(edit?.keywords ?? template.defaults.keywords));
   const [draft, setDraft] = useState("");
+  const [tagNotice, setTagNotice] = useState<string | null>(null);
   const addTags = (text: string) => {
-    const next = parseKeywords([...tags, text].join(","));
-    setTags(next);
+    const typed = parseKeywords(text);
+    const repeated = typed.filter((k) => tags.includes(k));
+    setTags(parseKeywords([...tags, ...typed].join(",")));
     setDraft("");
+    setTagNotice(repeated.length ? `“${repeated.join("”, “")}” já está na lista.` : null);
   };
   const [linkUrl, setLinkUrl] = useState(edit?.linkUrl ?? "");
   const [dmText, setDmText] = useState(edit ? edit.dmText.replace(/\n?\{\{\s*link\s*\}\}\s*$/i, "") : template.defaults.dmText);
@@ -157,6 +160,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
               Adicionar
             </button>
           </div>
+          {tagNotice && <p className="field-hint text-warn">{tagNotice}</p>}
           {tags.length > 0 ? (
             <ul className="mt-3 flex flex-wrap gap-1.5" aria-label="Palavras-chave">
               {tags.map((tag) => (
@@ -164,7 +168,10 @@ export function FlowForm({ template, account, media, edit }: Props) {
                   {tag}
                   <button
                     type="button"
-                    onClick={() => setTags(tags.filter((t) => t !== tag))}
+                    onClick={() => {
+                      setTags(tags.filter((t) => t !== tag));
+                      setTagNotice(null);
+                    }}
                     className="grid size-4 place-items-center rounded text-fg-3 hover:bg-white/10 hover:text-fg"
                     aria-label={`Remover ${tag}`}
                   >
