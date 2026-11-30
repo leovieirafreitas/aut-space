@@ -15,7 +15,18 @@ import {
 } from "./automations";
 import { readFlowForm } from "./flow-input";
 import { TEMPLATES } from "./templates";
-import { cancelScheduledPost, createScheduledPost, listScheduledPosts, type PostKind } from "./agenda";
+import {
+  cancelScheduledPost,
+  createDirectReel,
+  createScheduledPost,
+  createUploadTarget,
+  listScheduledPosts,
+  type PostKind,
+} from "./agenda";
+import { decryptSecret } from "./crypto";
+import { env } from "./env";
+import { createMediaContainer, getContainerStatus } from "./instagram";
+import { createUploadTicket } from "./upload-ticket";
 import { formatDateTime } from "./format";
 import { getAccountTimeZone, parseLocalDateTime } from "./timezone";
 import { getStoredDashboard, loadDashboard } from "./insights";
@@ -27,6 +38,17 @@ import { getStoredDashboard, loadDashboard } from "./insights";
 
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], isError: true });
+
+async function firstAccountWithToken() {
+  const { data } = await db()
+    .from("accounts")
+    .select("id, ig_user_id, access_token_enc")
+    .neq("status", "expired")
+    .order("connected_at", { ascending: true })
+    .limit(1)
+    .maybeSingle<{ id: string; ig_user_id: string; access_token_enc: string }>();
+  return data ?? null;
+}
 
 async function firstAccount() {
   const accounts = (await listAccounts()).filter((a) => a.status !== "expired");
@@ -288,19 +310,89 @@ export const mcpHandler = createMcpHandler(
     const KINDS: Record<string, PostKind> = { foto: "IMAGE", carrossel: "CAROUSEL", reel: "REELS", story: "STORIES" };
     const KIND_LABEL: Record<PostKind, string> = { IMAGE: "foto", CAROUSEL: "carrossel", REELS: "reel", STORIES: "story" };
     server.registerTool(
+      "preparar_envio_video",
+      {
+        title: "Preparar envio de vídeo do computador",
+        description:
+          "Use quando o vídeo do Reel é um ARQUIVO no computador (não um link). Cria o envio na Meta já com a legenda " +
+          "e devolve um script Python pronto: rode o script com o caminho do arquivo para mandar o vídeo direto para a Meta " +
+          "em pedaços (sem link público) e guardar a prévia. Depois chame agendar_post com tipo reel e `envio`. " +
+          "A legenda fica definida aqui. O envio vale 2 horas para subir o arquivo e o post precisa sair em até 20 horas.",
+        inputSchema: z.object({
+          tamanho_bytes: z.number().int().min(1).max(1024 * 1024 * 1024),
+          legenda: z.string().max(2200).optional(),
+        }),
+      },
+      async ({ tamanho_bytes, legenda }) => {
+        const account = await firstAccountWithToken();
+        if (!account) return fail("Nenhuma conta do Instagram conectada.");
+        try {
+          const containerId = await createMediaContainer(decryptSecret(account.access_token_enc), account.ig_user_id, {
+            media_type: "REELS",
+            upload_type: "resumable",
+            caption: legenda ?? "",
+            share_to_feed: true,
+          });
+          const PART = 45 * 1024 * 1024;
+          const previews: { uploadUrl: string; publicUrl: string }[] = [];
+          for (let offset = 0; offset < tamanho_bytes; offset += PART) {
+            previews.push(await createUploadTarget("video/mp4", Math.min(PART, tamanho_bytes - offset)));
+          }
+          const config = {
+            upload: `${env.appUrl}/api/agenda/upload/${containerId}`,
+            ticket: createUploadTicket(containerId),
+            size: tamanho_bytes,
+            previews: previews.map((p) => p.uploadUrl),
+          };
+          const script = [
+            "import json, sys, urllib.request",
+            `C = json.loads(${JSON.stringify(JSON.stringify(config))})`,
+            "path = sys.argv[1]; data = open(path, 'rb').read()",
+            "assert len(data) == C['size'], f'tamanho diferente: {len(data)} != {C[\"size\"]}'",
+            "CH = 3 * 1024 * 1024",
+            "for off in range(0, len(data), CH):",
+            "    req = urllib.request.Request(C['upload'], data=data[off:off+CH], method='POST', headers={'x-upload-ticket': C['ticket'], 'x-offset': str(off), 'x-file-size': str(len(data)), 'content-type': 'application/octet-stream'})",
+            "    print('meta', off, urllib.request.urlopen(req).read().decode())",
+            "P = 45 * 1024 * 1024",
+            "for i, url in enumerate(C['previews']):",
+            "    req = urllib.request.Request(url, data=data[i*P:(i+1)*P], method='PUT', headers={'content-type': 'video/mp4', 'x-upsert': 'false'})",
+            "    print('previa', i, urllib.request.urlopen(req).status)",
+            "print('ENVIO CONCLUIDO')",
+          ].join("\n");
+          return json({
+            container_id: containerId,
+            previa: previews.map((p) => p.publicUrl),
+            como_enviar:
+              "Salve `script_python` num arquivo (ex.: enviar.py) e rode: python3 enviar.py /caminho/do/video.mp4 . " +
+              "A última parte deve responder {\"complete\":true} e o script termina com ENVIO CONCLUIDO. " +
+              "Depois chame agendar_post com tipo \"reel\" e envio = { container_id, previa } (sem midias).",
+            script_python: script,
+          });
+        } catch (err) {
+          return fail(`Não deu para preparar o envio: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+        }
+      },
+    );
+
+    server.registerTool(
       "agendar_post",
       {
         title: "Agendar ou publicar post",
         description:
           "Agenda (ou publica na hora) uma foto, carrossel, Reel ou story no Instagram. " +
-          "As mídias precisam estar em endereços https públicos: imagem em JPEG, vídeo em MP4. " +
+          "As mídias vão por endereço https público (imagem em JPEG, vídeo em MP4). Se o vídeo do Reel é um arquivo no " +
+          "computador, use antes preparar_envio_video e passe `envio` aqui. " +
           "Foto = 1 imagem; reel = 1 vídeo; story = 1 imagem ou vídeo; carrossel = 2 a 10 itens. " +
           "`quando` é a data e hora no horário local do usuário (ex.: 2026-12-01T18:00, sem fuso: o sistema usa o fuso salvo na conta); sem `quando`, publica agora. " +
           "Opcional: `fluxo` liga uma automação de comentário → direct no post assim que ele for publicado. " +
           "Confirme com o usuário a legenda, a mídia e o horário antes de chamar.",
         inputSchema: z.object({
           tipo: z.enum(["foto", "carrossel", "reel", "story"]),
-          midias: z.array(z.object({ url: z.string().url(), tipo: z.enum(["imagem", "video"]) })).min(1).max(10),
+          midias: z.array(z.object({ url: z.string().url(), tipo: z.enum(["imagem", "video"]) })).max(10).optional(),
+          envio: z
+            .object({ container_id: z.string().regex(/^\d{5,30}$/), previa: z.array(z.string().url()).max(25).optional() })
+            .optional()
+            .describe("Reel cujo arquivo foi enviado com preparar_envio_video (no lugar de midias)."),
           legenda: z.string().max(2200).optional(),
           quando: z.string().optional(),
           fluxo: z
@@ -320,24 +412,58 @@ export const mcpHandler = createMcpHandler(
         const account = await firstAccount();
         if (!account) return fail("Nenhuma conta do Instagram conectada.");
         const tz = await getAccountTimeZone();
+        const trigger = input.fluxo
+          ? {
+              template: input.fluxo.modelo,
+              keywords: input.fluxo.palavras,
+              dmText: input.fluxo.mensagem,
+              linkUrl: input.fluxo.link ?? null,
+              publicReplyText: input.fluxo.resposta_publica ?? null,
+              gateText: input.fluxo.mensagem_portao ?? null,
+              nudgeText: input.fluxo.lembrete ?? null,
+            }
+          : null;
+        if (input.envio) {
+          if (input.tipo !== "reel") return fail("`envio` só vale para tipo reel.");
+          try {
+            const withToken = await firstAccountWithToken();
+            const status = await getContainerStatus(decryptSecret(withToken!.access_token_enc), input.envio.container_id);
+            if (status.code === "ERROR" || status.code === "EXPIRED") {
+              return fail(`A Meta recusou o vídeo: ${status.detail ?? status.code}. Prepare o envio de novo.`);
+            }
+            const created = await createDirectReel({
+              accountId: account.id,
+              containerId: input.envio.container_id,
+              caption: input.legenda ?? null,
+              scheduledAt: input.quando ? parseLocalDateTime(input.quando, tz) : null,
+              fileName: null,
+              previewUrls: input.envio.previa,
+              trigger,
+            });
+            return json({
+              id: created.id,
+              conta: account.username,
+              situacao: input.quando ? "agendado" : "publicando agora",
+              video_na_meta: status.code,
+              quando: formatDateTime(new Date(created.scheduledAt), tz),
+              fuso: tz,
+              fluxo: input.fluxo ? "será ligado quando o post sair" : "nenhum",
+              observacao: "A legenda é a que foi passada em preparar_envio_video.",
+            });
+          } catch (err) {
+            return fail(`Não deu para agendar: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+          }
+        }
+        if (!input.midias?.length) return fail("Faltou `midias` (links https) ou `envio` (arquivo enviado com preparar_envio_video).");
+        const midias = input.midias;
         try {
           const created = await createScheduledPost({
             accountId: account.id,
             kind: KINDS[input.tipo],
             caption: input.legenda ?? null,
-            media: input.midias.map((m) => ({ url: m.url, type: m.tipo === "video" ? "video" : "image" })),
+            media: midias.map((m) => ({ url: m.url, type: m.tipo === "video" ? "video" : "image" })),
             scheduledAt: input.quando ? parseLocalDateTime(input.quando, tz) : null,
-            trigger: input.fluxo
-              ? {
-                  template: input.fluxo.modelo,
-                  keywords: input.fluxo.palavras,
-                  dmText: input.fluxo.mensagem,
-                  linkUrl: input.fluxo.link ?? null,
-                  publicReplyText: input.fluxo.resposta_publica ?? null,
-                  gateText: input.fluxo.mensagem_portao ?? null,
-                  nudgeText: input.fluxo.lembrete ?? null,
-                }
-              : null,
+            trigger,
           });
           return json({
             id: created.id,

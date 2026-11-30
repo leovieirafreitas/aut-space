@@ -3,6 +3,7 @@ import { db } from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
 import { uploadContainerChunk } from "@/lib/instagram";
 import { SESSION_COOKIE, unsealSession } from "@/lib/session";
+import { verifyUploadTicket } from "@/lib/upload-ticket";
 
 export const maxDuration = 60;
 
@@ -15,16 +16,19 @@ const MAX_FILE = 1024 * 1024 * 1024; // 1 GB, o teto da Meta para Reels
  * O arquivo não fica guardado no Aut Space, e o token do Instagram nunca vai para o navegador.
  */
 export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/upload/[containerId]">) {
-  if (!unsealSession(request.cookies.get(SESSION_COOKIE)?.value)) {
-    return NextResponse.json({ error: "Sessão expirada. Entre de novo." }, { status: 401 });
+  const { containerId } = await ctx.params;
+  // Entra quem está logado no painel, ou quem tem o bilhete temporário daquele envio (Claude pelo MCP).
+  const hasSession = Boolean(unsealSession(request.cookies.get(SESSION_COOKIE)?.value));
+  const hasTicket = verifyUploadTicket(containerId, request.headers.get("x-upload-ticket"));
+  if (!hasSession && !hasTicket) {
+    return NextResponse.json({ error: "Sem permissão: sessão expirada ou bilhete de envio inválido." }, { status: 401 });
   }
-  // Só aceita chamada vinda do próprio painel.
+  // Com sessão (cookie), só aceita chamada vinda do próprio painel.
   const origin = request.headers.get("origin");
-  if (origin && origin !== request.nextUrl.origin) {
+  if (!hasTicket && origin && origin !== request.nextUrl.origin) {
     return NextResponse.json({ error: "Origem não permitida." }, { status: 403 });
   }
 
-  const { containerId } = await ctx.params;
   const offset = Number(request.headers.get("x-offset"));
   const fileSize = Number(request.headers.get("x-file-size"));
   if (!/^\d{5,30}$/.test(containerId) || !Number.isInteger(offset) || !Number.isInteger(fileSize) || offset < 0 || fileSize <= 0 || fileSize > MAX_FILE) {
