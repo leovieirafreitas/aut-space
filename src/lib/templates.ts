@@ -39,7 +39,7 @@ export type Template = {
     keywords: string;
     dmText: string;
     publicReply: string;
-    /** Portão: direct para quem ainda não segue (vai com o botão "Já segui ✅"). */
+    /** Portão: direct para quem ainda não segue (vai com o botão "Já segui"). */
     gateText?: string;
     /** Portão: lembrete quando a pessoa toca no botão e ainda não segue. */
     nudgeText?: string;
@@ -86,7 +86,7 @@ export const TEMPLATES: Template[] = [
     id: "follow_gate",
     title: "Link só para seguidores",
     description:
-      "Comentou e já segue: recebe o link. Não segue: recebe “me segue para liberar” com o botão “Já segui ✅”. Assim que seguir e tocar, o link é liberado.",
+      "Comentou e já segue: recebe o link. Não segue: recebe “me segue para liberar” com o botão “Já segui”. Assim que seguir e tocar, o link é liberado.",
     goal: "Ganhar seguidores",
     trigger: "Comentário",
     icon: "lock",
@@ -108,7 +108,7 @@ export const TEMPLATES: Template[] = [
     id: "gift_followers",
     title: "Brinde para seguidores",
     description:
-      "Ofereça um guia, e-book ou cupom só para quem segue. Quem não segue recebe o convite com o botão “Já segui ✅” e ganha o brinde assim que seguir.",
+      "Ofereça um guia, e-book ou cupom só para quem segue. Quem não segue recebe o convite com o botão “Já segui” e ganha o brinde assim que seguir.",
     goal: "Ganhar seguidores",
     trigger: "Comentário",
     icon: "bolt",

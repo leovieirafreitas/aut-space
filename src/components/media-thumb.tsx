@@ -52,7 +52,7 @@ export function MediaThumb({
         <span className="absolute right-1 bottom-1 rounded bg-black/70 px-1 font-mono text-[9px] text-fg">REEL</span>
       )}
       {type === "CAROUSEL_ALBUM" && (
-        <span className="absolute right-1 bottom-1 rounded bg-black/70 px-1 font-mono text-[9px] text-fg">⧉</span>
+        <span className="absolute right-1 bottom-1 rounded bg-black/70 px-1 font-mono text-[9px] text-fg">CARROSSEL</span>
       )}
     </span>
   );

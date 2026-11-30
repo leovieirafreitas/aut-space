@@ -308,28 +308,50 @@ export async function sendPrivateReply(
   };
 }
 
+export type LinkButton = { title: string; url: string };
+
+/** Mensagem com até 3 botões que abrem links (button template da Meta). */
+export function buttonTemplate(text: string, links: LinkButton[]) {
+  return {
+    attachment: {
+      type: "template",
+      payload: {
+        template_type: "button",
+        text: text.slice(0, 640),
+        buttons: links.slice(0, 3).map((l) => ({ type: "web_url", url: l.url, title: l.title.slice(0, 20) })),
+      },
+    },
+  };
+}
+
+/** Resposta privada com uma mensagem pronta (texto, botões de link…). */
+export async function sendPrivateReplyMessage(
+  token: string,
+  igUserId: string,
+  commentId: string,
+  message: Record<string, unknown>,
+  buttons?: string[],
+) {
+  const json = await graphPost(`${igUserId}/messages`, token, {
+    recipient: { comment_id: commentId },
+    message: { ...message, ...quickReplies(buttons) },
+  });
+  return { messageId: json.message_id != null ? String(json.message_id) : null };
+}
+
 /**
  * Direct comum para uma pessoa (pelo IGSID). Só vale dentro das 24h depois da última mensagem dela.
- * Com `link`, manda um cartão com botão que abre o link; com `buttons`, respostas rápidas.
+ * Com `links`, manda um cartão com até 3 botões que abrem links; com `buttons`, respostas rápidas.
  */
 export async function sendMessage(
   token: string,
   igUserId: string,
   recipientId: string,
   text: string,
-  options: { buttons?: string[]; link?: { title: string; url: string } } = {},
+  options: { buttons?: string[]; links?: LinkButton[] } = {},
 ) {
-  const message = options.link
-    ? {
-        attachment: {
-          type: "template",
-          payload: {
-            template_type: "button",
-            text: text.slice(0, 640),
-            buttons: [{ type: "web_url", url: options.link.url, title: options.link.title.slice(0, 20) }],
-          },
-        },
-      }
+  const message = options.links?.length
+    ? { ...buttonTemplate(text, options.links), ...quickReplies(options.buttons) }
     : { text, ...quickReplies(options.buttons) };
   const json = await graphPost(`${igUserId}/messages`, token, { recipient: { id: recipientId }, message });
   return { messageId: json.message_id != null ? String(json.message_id) : null };

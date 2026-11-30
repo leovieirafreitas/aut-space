@@ -8,7 +8,10 @@ import {
   replyToComment,
   sendMessage,
   sendPrivateReply,
+  sendPrivateReplyMessage,
+  buttonTemplate,
   type InstagramComment,
+  type LinkButton,
 } from "./instagram";
 import { findKeyword, renderTemplate } from "./matching";
 
@@ -58,6 +61,10 @@ type AutomationRow = {
   template: string;
   dm_text: string;
   link_url: string | null;
+  buttons: { label: string; url: string }[] | null;
+  followup_text: string | null;
+  followup_buttons: { label: string; url: string }[] | null;
+  followup_label: string | null;
   public_reply_text: string | null;
   gate_text: string | null;
   nudge_text: string | null;
@@ -80,6 +87,8 @@ export type EngineReport = {
   gateDelivered: number;
   /** Lembretes enviados para quem respondeu sem seguir. */
   gateNudged: number;
+  /** Mensagens seguintes enviadas. */
+  followups: number;
   errors: { automationId: string; error: string }[];
 };
 
@@ -98,13 +107,14 @@ export async function runAutomations(options: { automationId?: string } = {}): P
     gated: 0,
     gateDelivered: 0,
     gateNudged: 0,
+    followups: 0,
     errors: [],
   };
 
   let query = db()
     .from("automations")
     .select(
-      "id, account_id, media_id, template, keywords, dm_text, link_url, public_reply_text, gate_text, nudge_text, starts_at, last_polled_at, accounts(id, ig_user_id, username, access_token_enc, status)",
+      "id, account_id, media_id, template, keywords, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text, starts_at, last_polled_at, accounts(id, ig_user_id, username, access_token_enc, status)",
     )
     .eq("active", true);
   if (options.automationId) query = query.eq("id", options.automationId);
@@ -175,6 +185,11 @@ export async function runAutomations(options: { automationId?: string } = {}): P
     await runFollowGates(report, tokens, options.automationId);
   } catch (err) {
     report.errors.push({ automationId: options.automationId ?? "portao", error: errorMessage(err) });
+  }
+  try {
+    await runFollowups(report, tokens, options.automationId);
+  } catch (err) {
+    report.errors.push({ automationId: options.automationId ?? "seguinte", error: errorMessage(err) });
   }
 
   return report;
@@ -276,13 +291,14 @@ async function processComment(input: {
     }
   }
 
-  // 4. Direct (resposta privada).
-  const vars = { username: comment.username, link: automation.link_url };
+  // 4. Direct (resposta privada) com os botões de link.
+  const vars = linkVars(automation, comment.username);
   let dmSent = false;
   try {
-    const dm = await sendPrivateReply(token, igUserId, comment.id, renderTemplate(automation.dm_text, vars));
+    const dm = await sendLinkPrivateReply(token, igUserId, comment.id, automation, vars);
     dmSent = true;
     await finish({ dm_status: "sent", dm_message_id: dm.messageId, dm_error: null });
+    await queueFollowup(automation, comment);
   } catch (err) {
     await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
   }
@@ -346,7 +362,7 @@ async function processGateComment(input: {
     return "duplicate";
   }
 
-  const vars = { username: comment.username, link: automation.link_url };
+  const vars = linkVars(automation, comment.username);
   let follows: boolean | null;
   try {
     follows = await getFollowStatus(token, comment.fromId);
@@ -365,11 +381,12 @@ async function processGateComment(input: {
   let messageId: string | null = null;
   try {
     if (follows) {
-      messageId = (await sendPrivateReply(token, igUserId, comment.id, renderTemplate(automation.dm_text, vars))).messageId;
+      messageId = (await sendLinkPrivateReply(token, igUserId, comment.id, automation, vars)).messageId;
+      await queueFollowup(automation, comment);
     } else {
       const gateText = renderTemplate(automation.gate_text ?? automation.dm_text, vars);
       try {
-        // Tenta com o botão "Já segui ✅"; se a Meta não aceitar botão na resposta privada, vai só texto.
+        // Tenta com o botão "Já segui"; se a Meta não aceitar botão na resposta privada, vai só texto.
         messageId = (await sendPrivateReply(token, igUserId, comment.id, gateText, [GATE_BUTTON])).messageId;
       } catch {
         messageId = (await sendPrivateReply(token, igUserId, comment.id, gateText + GATE_BUTTON_FALLBACK)).messageId;
@@ -426,7 +443,7 @@ type GateRow = {
   nudged_message_id: string | null;
   checks: number;
   created_at: string;
-  automations: { dm_text: string; nudge_text: string | null; link_url: string | null; active: boolean } | null;
+  automations: FollowupConfig & { dm_text: string; nudge_text: string | null; link_url: string | null; active: boolean } | null;
   accounts: { ig_user_id: string; access_token_enc: string; status: string } | null;
 };
 
@@ -448,7 +465,7 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
   let query = db()
     .from("follow_gates")
     .select(
-      "id, automation_id, account_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, created_at, automations(dm_text, nudge_text, link_url, active), accounts(ig_user_id, access_token_enc, status)",
+      "id, automation_id, account_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, created_at, automations(dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
     )
     .in("status", ["waiting_reply", "waiting_follow"]);
   if (automationId) query = query.eq("automation_id", automationId);
@@ -502,10 +519,15 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
         const follows = await getFollowStatus(token, gate.commenter_id);
         update.checks = gate.checks + 1;
         update.last_checked_at = new Date().toISOString();
-        const vars = { username: gate.commenter_username, link: gate.automations!.link_url };
+        const vars = linkVars(gate.automations!, gate.commenter_username);
 
         if (follows) {
-          const sent = await deliverLink(token, account.ig_user_id, gate.commenter_id, gate.automations!.dm_text, vars);
+          const sent = await deliverLink(token, account.ig_user_id, gate.commenter_id, gate.automations!, vars);
+          // A conversa está aberta (ela tocou no botão): a mensagem seguinte sai logo depois do link.
+          if (gate.automations!.followup_text) {
+            await sendFollowup(token, account.ig_user_id, gate.commenter_id, gate.automations!, vars);
+            report.followups++;
+          }
           Object.assign(update, {
             status: "delivered",
             delivered_at: new Date().toISOString(),
@@ -541,23 +563,192 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
   }
 }
 
-/** Manda o link liberado: cartão com botão "Abrir o link" e, se a Meta não aceitar, texto com o link. */
+type FollowupConfig = {
+  link_url: string | null;
+  buttons: { label: string; url: string }[] | null;
+  followup_text: string | null;
+  followup_buttons: { label: string; url: string }[] | null;
+  followup_label: string | null;
+};
+
+/** Botões de link do fluxo (o link antigo vira "Abrir o link"). */
+function linkButtons(a: Pick<FollowupConfig, "buttons" | "link_url">): LinkButton[] {
+  const list = (a.buttons ?? []).filter((b) => b?.url).map((b) => ({ title: b.label || "Abrir o link", url: b.url }));
+  if (list.length === 0 && a.link_url) list.push({ title: "Abrir o link", url: a.link_url });
+  return list.slice(0, 3);
+}
+
+function linkVars(a: Pick<FollowupConfig, "buttons" | "link_url">, username: string | null) {
+  return { username, link: linkButtons(a)[0]?.url ?? null };
+}
+
+/** Texto com os links escritos, para quando a Meta não aceita o cartão com botões. */
+function withLinksAsText(text: string, links: LinkButton[], firstAlreadyInText: boolean) {
+  const rest = firstAlreadyInText ? links.slice(1) : links;
+  return [text, ...rest.map((l) => `${l.title}: ${l.url}`)].filter(Boolean).join("\n");
+}
+
+const FOLLOWUP_DEFAULT_LABEL = "Quero mais ✨";
+
+/**
+ * Link pela resposta privada (1º direct): tenta o cartão com os botões; se a Meta recusar, texto com os links.
+ * Se tiver mensagem seguinte, vai junto a resposta rápida que a chama.
+ */
+async function sendLinkPrivateReply(
+  token: string,
+  igUserId: string,
+  commentId: string,
+  a: FollowupConfig & { dm_text: string },
+  vars: { username: string | null; link: string | null },
+) {
+  const links = linkButtons(a);
+  const quick = a.followup_text ? [a.followup_label || FOLLOWUP_DEFAULT_LABEL] : undefined;
+  const full = renderTemplate(a.dm_text, vars);
+  if (links.length > 0) {
+    try {
+      const text = renderTemplate(a.dm_text, { ...vars, link: "" }) || "Aqui está 👇";
+      return await sendPrivateReplyMessage(token, igUserId, commentId, buttonTemplate(text, links), quick);
+    } catch {
+      // segue para texto
+    }
+  }
+  const text = withLinksAsText(full, links, /\{\{\s*link\s*\}\}/i.test(a.dm_text));
+  try {
+    return await sendPrivateReply(token, igUserId, commentId, text, quick);
+  } catch (err) {
+    if (!quick) throw err;
+    return sendPrivateReply(token, igUserId, commentId, text);
+  }
+}
+
+/** Link por direct comum (janela aberta): cartão com os botões e, se a Meta não aceitar, texto com os links. */
 async function deliverLink(
   token: string,
   igUserId: string,
   recipientId: string,
-  template: string,
+  a: FollowupConfig & { dm_text: string },
   vars: { username: string | null; link: string | null },
 ) {
-  if (vars.link) {
+  const links = linkButtons(a);
+  if (links.length > 0) {
     try {
-      const text = renderTemplate(template, { ...vars, link: "" }) || "Aqui está o seu link 👇";
-      return await sendMessage(token, igUserId, recipientId, text, { link: { title: "Abrir o link", url: vars.link } });
+      const text = renderTemplate(a.dm_text, { ...vars, link: "" }) || "Aqui está o seu link 👇";
+      return await sendMessage(token, igUserId, recipientId, text, { links });
     } catch {
       // segue para o texto simples
     }
   }
-  return sendMessage(token, igUserId, recipientId, renderTemplate(template, vars));
+  return sendMessage(token, igUserId, recipientId, withLinksAsText(renderTemplate(a.dm_text, vars), links, /\{\{\s*link\s*\}\}/i.test(a.dm_text)));
+}
+
+/** A mensagem seguinte (ex.: "Quer uma análise?" + botão do WhatsApp). */
+async function sendFollowup(
+  token: string,
+  igUserId: string,
+  recipientId: string,
+  a: FollowupConfig,
+  vars: { username: string | null; link: string | null },
+) {
+  const links = (a.followup_buttons ?? []).filter((b) => b?.url).map((b) => ({ title: b.label || "Abrir", url: b.url })).slice(0, 3);
+  const text = renderTemplate(a.followup_text ?? "", vars);
+  if (links.length > 0) {
+    try {
+      return await sendMessage(token, igUserId, recipientId, text, { links });
+    } catch {
+      return sendMessage(token, igUserId, recipientId, withLinksAsText(text, links, false));
+    }
+  }
+  return sendMessage(token, igUserId, recipientId, text);
+}
+
+/** Link saiu pelo 1º direct: a mensagem seguinte espera a pessoa tocar na resposta rápida (ou responder). */
+async function queueFollowup(automation: AutomationRow, comment: InstagramComment) {
+  if (!automation.followup_text || !comment.fromId) return;
+  await db()
+    .from("followups")
+    .upsert(
+      {
+        automation_id: automation.id,
+        account_id: automation.account_id,
+        commenter_id: comment.fromId,
+        commenter_username: comment.username,
+        status: "waiting_reply",
+      },
+      { onConflict: "automation_id,commenter_id", ignoreDuplicates: true },
+    );
+}
+
+type FollowupRow = {
+  id: string;
+  automation_id: string;
+  account_id: string;
+  commenter_id: string;
+  commenter_username: string | null;
+  created_at: string;
+  automations: (FollowupConfig & { active: boolean }) | null;
+  accounts: { ig_user_id: string; access_token_enc: string; status: string } | null;
+};
+
+/** Mensagens seguintes pendentes: quando a pessoa toca/responde no direct, manda a mensagem seguinte. */
+async function runFollowups(report: EngineReport, tokens: Map<string, string>, automationId?: string) {
+  const now = Date.now();
+  await db()
+    .from("followups")
+    .update({ status: "expired" })
+    .eq("status", "waiting_reply")
+    .lt("created_at", new Date(now - GATE_TTL).toISOString());
+
+  let query = db()
+    .from("followups")
+    .select(
+      "id, automation_id, account_id, commenter_id, commenter_username, created_at, automations(link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
+    )
+    .eq("status", "waiting_reply");
+  if (automationId) query = query.eq("automation_id", automationId);
+  const { data, error } = await query.returns<FollowupRow[]>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
+
+  const byAccount = new Map<string, FollowupRow[]>();
+  for (const f of data ?? []) {
+    if (!f.accounts || f.accounts.status === "expired" || !f.automations?.active || !f.automations.followup_text) continue;
+    byAccount.set(f.account_id, [...(byAccount.get(f.account_id) ?? []), f]);
+  }
+
+  for (const [accountId, items] of byAccount) {
+    const account = items[0].accounts!;
+    if (!tokens.has(accountId)) tokens.set(accountId, decryptSecret(account.access_token_enc));
+    const token = tokens.get(accountId)!;
+    const conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    const lastFromPerson = new Map<string, number>();
+    for (const conversation of conversations) {
+      for (const message of conversation.messages) {
+        if (!message.fromId || message.fromId === account.ig_user_id) continue;
+        const at = new Date(message.createdTime).getTime();
+        if (at > (lastFromPerson.get(message.fromId) ?? 0)) lastFromPerson.set(message.fromId, at);
+      }
+    }
+    for (const f of items) {
+      const repliedAt = lastFromPerson.get(f.commenter_id) ?? 0;
+      // Só depois que ela tocou/respondeu (a Meta abre a conversa) e dentro de 24h.
+      if (repliedAt < new Date(f.created_at).getTime() - 60_000 || now - repliedAt > MESSAGING_WINDOW) continue;
+      const { data: claimed } = await db()
+        .from("followups")
+        .update({ locked_until: new Date(now + 30_000).toISOString() })
+        .eq("id", f.id)
+        .eq("status", "waiting_reply")
+        .or(`locked_until.is.null,locked_until.lt.${new Date(now).toISOString()}`)
+        .select("id");
+      if (!claimed?.length) continue;
+      try {
+        await sendFollowup(token, account.ig_user_id, f.commenter_id, f.automations!, linkVars(f.automations!, f.commenter_username));
+        await db().from("followups").update({ status: "sent", sent_at: new Date().toISOString(), locked_until: null, last_error: null }).eq("id", f.id);
+        report.followups++;
+      } catch (err) {
+        await db().from("followups").update({ last_error: errorMessage(err), locked_until: null }).eq("id", f.id);
+        report.errors.push({ automationId: f.automation_id, error: `Mensagem seguinte @${f.commenter_username}: ${errorMessage(err)}` });
+      }
+    }
+  }
 }
 
 async function claimGate(gateId: string): Promise<boolean> {

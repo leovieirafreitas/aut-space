@@ -22,6 +22,10 @@ export type Automation = {
   publicReplyText: string | null;
   gateText: string | null;
   nudgeText: string | null;
+  buttons: LinkButtonInput[];
+  followupText: string | null;
+  followupButtons: LinkButtonInput[];
+  followupLabel: string | null;
   active: boolean;
   archivedAt: Date | null;
   startsAt: Date;
@@ -29,6 +33,8 @@ export type Automation = {
   lastError: string | null;
   createdAt: Date;
 };
+
+export type LinkButtonInput = { label: string; url: string };
 
 export type AutomationStats = { matched: number; sent: number; failed: number; duplicates: number };
 
@@ -48,6 +54,10 @@ type AutomationRow = {
   public_reply_text: string | null;
   gate_text: string | null;
   nudge_text: string | null;
+  buttons: LinkButtonInput[] | null;
+  followup_text: string | null;
+  followup_buttons: LinkButtonInput[] | null;
+  followup_label: string | null;
   active: boolean;
   archived_at: string | null;
   starts_at: string;
@@ -58,7 +68,7 @@ type AutomationRow = {
 };
 
 const COLUMNS =
-  "id, account_id, name, template, media_id, media_permalink, media_caption, media_thumbnail_url, media_type, keywords, dm_text, link_url, public_reply_text, gate_text, nudge_text, active, archived_at, starts_at, last_polled_at, last_error, created_at, accounts(username)";
+  "id, account_id, name, template, media_id, media_permalink, media_caption, media_thumbnail_url, media_type, keywords, dm_text, link_url, public_reply_text, gate_text, nudge_text, buttons, followup_text, followup_buttons, followup_label, active, archived_at, starts_at, last_polled_at, last_error, created_at, accounts(username)";
 
 const toDate = (value: string | null) => (value ? new Date(value) : null);
 
@@ -80,6 +90,10 @@ function toAutomation(row: AutomationRow): Automation {
     publicReplyText: row.public_reply_text,
     gateText: row.gate_text,
     nudgeText: row.nudge_text,
+    buttons: row.buttons?.length ? row.buttons : row.link_url ? [{ label: "Abrir o link", url: row.link_url }] : [],
+    followupText: row.followup_text,
+    followupButtons: row.followup_buttons ?? [],
+    followupLabel: row.followup_label,
     active: row.active,
     archivedAt: toDate(row.archived_at),
     startsAt: new Date(row.starts_at),
@@ -172,6 +186,10 @@ export type NewAutomation = {
   publicReplyText: string | null;
   gateText: string | null;
   nudgeText: string | null;
+  buttons: LinkButtonInput[];
+  followupText: string | null;
+  followupButtons: LinkButtonInput[];
+  followupLabel: string | null;
 };
 
 /** Cria o gatilho já com os dados do post (miniatura, legenda, link) copiados da Meta. */
@@ -196,6 +214,10 @@ export async function createAutomation(input: NewAutomation): Promise<string> {
         public_reply_text: input.publicReplyText,
         gate_text: input.gateText,
         nudge_text: input.nudgeText,
+        buttons: input.buttons,
+        followup_text: input.followupText,
+        followup_buttons: input.followupButtons,
+        followup_label: input.followupLabel,
       })
       .select("id")
       .single<{ id: string }>(),
@@ -254,6 +276,10 @@ export async function updateAutomation(id: string, input: NewAutomation) {
         public_reply_text: input.publicReplyText,
         gate_text: input.gateText,
         nudge_text: input.nudgeText,
+        buttons: input.buttons,
+        followup_text: input.followupText,
+        followup_buttons: input.followupButtons,
+        followup_label: input.followupLabel,
       })
       .eq("id", id),
   );

@@ -32,7 +32,14 @@ async function readFlowForm(formData: FormData): Promise<{ flow: NewAutomation }
   const name = text(formData, "name");
   const keywords = parseKeywords(text(formData, "keywords"));
   let dmText = text(formData, "dmText");
-  const linkUrl = text(formData, "linkUrl") || null;
+  const buttons = readButtons(formData, "button");
+  if ("error" in buttons) return buttons;
+  const linkUrl = buttons.list[0]?.url ?? null;
+  const followOn = formData.get("followupEnabled") === "on";
+  const followupText = followOn ? text(formData, "followupText") : "";
+  const followupLabel = followOn ? text(formData, "followupLabel") : "";
+  const followupButtons = followOn ? readButtons(formData, "followupButton") : { list: [] };
+  if ("error" in followupButtons) return followupButtons;
   const replyOn = formData.get("publicReplyEnabled") === "on";
   const publicReplyText = replyOn ? text(formData, "publicReplyText") : "";
   const gateText = template.gate ? text(formData, "gateText") : "";
@@ -46,7 +53,9 @@ async function readFlowForm(formData: FormData): Promise<{ flow: NewAutomation }
   if (template.gate && !gateText) return { error: "Escreva a mensagem para quem ainda não segue." };
   if (template.gate && !nudgeText) return { error: "Escreva o lembrete para quem tocar no botão sem seguir." };
   if (gateText.length > 1000 || nudgeText.length > 1000) return { error: "As mensagens podem ter até 1000 caracteres." };
-  if (linkUrl && !/^https?:\/\/\S+\.\S+/i.test(linkUrl)) return { error: "O link precisa começar com https://" };
+  if (followOn && !followupText) return { error: "Escreva a mensagem seguinte ou desligue essa opção." };
+  if (followupText.length > 640) return { error: "A mensagem seguinte pode ter até 640 caracteres." };
+  if (followupLabel.length > 20) return { error: "O botão que chama a mensagem seguinte pode ter até 20 caracteres." };
   if (/\{\{\s*link\s*\}\}/i.test(dmText) && !linkUrl) return { error: "A mensagem usa {{link}}, mas o link está vazio." };
   if (linkUrl && !/\{\{\s*link\s*\}\}/i.test(dmText)) dmText = `${dmText}\n{{link}}`;
   if (dmText.length > 1000) return { error: "A mensagem do direct pode ter até 1000 caracteres." };
@@ -68,8 +77,27 @@ async function readFlowForm(formData: FormData): Promise<{ flow: NewAutomation }
       publicReplyText: publicReplyText || null,
       gateText: gateText || null,
       nudgeText: nudgeText || null,
+      buttons: buttons.list,
+      followupText: followupText || null,
+      followupButtons: followupButtons.list,
+      followupLabel: followupLabel || null,
     },
   };
+}
+
+/** Lê até 3 botões de link do formulário (prefix-label-0, prefix-url-0…). */
+function readButtons(formData: FormData, prefix: string): { list: { label: string; url: string }[] } | { error: string } {
+  const list: { label: string; url: string }[] = [];
+  for (let i = 0; i < 3; i++) {
+    const label = text(formData, `${prefix}-label-${i}`);
+    const url = text(formData, `${prefix}-url-${i}`);
+    if (!label && !url) continue;
+    if (!url) return { error: `Falta o link do botão “${label}”.` };
+    if (!/^https?:\/\/\S+\.\S+/i.test(url)) return { error: `O link “${url}” precisa começar com https://` };
+    if (label.length > 20) return { error: `O nome do botão “${label}” pode ter até 20 caracteres.` };
+    list.push({ label: label || "Abrir o link", url });
+  }
+  return { list };
 }
 
 const failure = (err: unknown) => (err instanceof Error ? err.message : "erro desconhecido");

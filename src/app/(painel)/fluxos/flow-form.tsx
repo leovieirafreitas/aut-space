@@ -23,6 +23,10 @@ type Props = {
     mediaId: string;
     keywords: string;
     linkUrl: string;
+    buttons: { label: string; url: string }[];
+    followupText: string | null;
+    followupButtons: { label: string; url: string }[];
+    followupLabel: string | null;
     dmText: string;
     publicReply: string | null;
     gateText: string;
@@ -47,7 +51,16 @@ export function FlowForm({ template, account, media, edit }: Props) {
     setDraft("");
     setTagNotice(repeated.length ? `“${repeated.join("”, “")}” já está na lista.` : null);
   };
-  const [linkUrl, setLinkUrl] = useState(edit?.linkUrl ?? "");
+  const [buttons, setButtons] = useState<ButtonRow[]>(() =>
+    edit?.buttons?.length ? edit.buttons : [{ label: template.gate ? "Abrir o link" : "Abrir o link", url: "" }],
+  );
+  const linkUrl = buttons.find((b) => b.url.trim())?.url.trim() ?? "";
+  const [followOn, setFollowOn] = useState(Boolean(edit?.followupText));
+  const [followupText, setFollowupText] = useState(edit?.followupText ?? "Quer receber uma análise gratuita do seu perfil? É só tocar abaixo.");
+  const [followupLabel, setFollowupLabel] = useState(edit?.followupLabel ?? "Quero a análise");
+  const [followupButtons, setFollowupButtons] = useState<ButtonRow[]>(() =>
+    edit?.followupButtons?.length ? edit.followupButtons : [{ label: "Falar no WhatsApp", url: "" }],
+  );
   const [dmText, setDmText] = useState(edit ? edit.dmText.replace(/\n?\{\{\s*link\s*\}\}\s*$/i, "") : template.defaults.dmText);
   const [replyOn, setReplyOn] = useState(edit ? edit.publicReply !== null : true);
   const [publicReply, setPublicReply] = useState(edit?.publicReply ?? template.defaults.publicReply);
@@ -64,10 +77,9 @@ export function FlowForm({ template, account, media, edit }: Props) {
   const exampleComment = testComment || `${parsedKeywords[0] ?? "QUERO"} por favor!`;
   const matched = findKeyword(exampleComment, parsedKeywords);
   const vars = { username: EXAMPLE_USER, link: linkUrl || "https://seulink.com" };
-  const dmPreview = renderTemplate(
-    linkUrl && !/\{\{\s*link\s*\}\}/i.test(dmText) ? `${dmText}\n{{link}}` : dmText,
-    vars,
-  );
+  // Com botões, o link vai nos botões: o texto aparece sem o {{link}}.
+  const linkButtons = buttons.filter((b) => b.url.trim());
+  const dmPreview = renderTemplate(dmText, { ...vars, link: linkButtons.length ? "" : vars.link });
   const selected = gridMedia.find((m) => m.id === mediaId) ?? media.find((m) => m.id === mediaId);
   const gate = template.gate;
 
@@ -194,19 +206,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
               : "Use {{username}} para o @ da pessoa e {{link}} onde o link deve aparecer."
           }
         >
-          <label className="field-label" htmlFor="linkUrl">
-            Link (opcional)
-          </label>
-          <input
-            id="linkUrl"
-            name="linkUrl"
-            type="url"
-            value={linkUrl}
-            onChange={(e) => setLinkUrl(e.target.value)}
-            className="input"
-            placeholder="https://seusite.com/guia"
-          />
-          <label className="field-label mt-4" htmlFor="dmText">
+          <label className="field-label" htmlFor="dmText">
             Mensagem
           </label>
           <textarea
@@ -220,13 +220,16 @@ export function FlowForm({ template, account, media, edit }: Props) {
             required
           />
           <p className="mt-1.5 text-right text-[12px] text-fg-3">{dmText.length}/1000</p>
+          <p className="field-label mt-2">Botões de link</p>
+          <ButtonsEditor prefix="button" rows={buttons} onChange={setButtons} />
+          <p className="field-hint">Até 3 botões. Cada um abre o seu link (e-book, WhatsApp, site…).</p>
         </Step>
 
         {gate && (
           <Step
             n={4}
             title="O portão (para quem ainda não segue)"
-            hint="Essas mensagens vão com o botão “Já segui ✅”. Quando a pessoa toca, o Aut Space confere se ela segue: segue → recebe o link; não segue → recebe o lembrete com o botão de novo."
+            hint="Essas mensagens vão com o botão “Já segui”. Quando a pessoa toca, o Aut Space confere se ela segue: segue → recebe o link; não segue → recebe o lembrete com o botão de novo."
           >
             <label className="field-label" htmlFor="gateText">
               Primeira mensagem
@@ -261,7 +264,66 @@ export function FlowForm({ template, account, media, edit }: Props) {
           </Step>
         )}
 
-        <Step n={gate ? 5 : 4} title="Resposta pública" hint="Aparece embaixo do comentário, para todo mundo ver que funciona.">
+        <Step
+          n={gate ? 5 : 4}
+          title="Mensagem seguinte (opcional)"
+          hint={
+            gate
+              ? "Chega logo depois do link. Ex.: “Quer uma análise?” com o botão do WhatsApp."
+              : "Chega quando a pessoa toca no botão de resposta abaixo do link (regra da Meta: a 2ª mensagem precisa de uma resposta dela)."
+          }
+        >
+          <label className="flex items-center gap-2.5 text-sm">
+            <input
+              type="checkbox"
+              name="followupEnabled"
+              checked={followOn}
+              onChange={(e) => setFollowOn(e.target.checked)}
+              className="size-4 accent-white"
+            />
+            Mandar uma mensagem depois do link
+          </label>
+          {followOn && (
+            <div className="mt-4 grid gap-4">
+              {!gate && (
+                <div>
+                  <label className="field-label" htmlFor="followupLabel">
+                    Botão de resposta abaixo do link
+                  </label>
+                  <input
+                    id="followupLabel"
+                    name="followupLabel"
+                    value={followupLabel}
+                    onChange={(e) => setFollowupLabel(e.target.value)}
+                    maxLength={20}
+                    className="input"
+                  />
+                  <p className="field-hint">Até 20 caracteres. Ao tocar, chega a mensagem seguinte.</p>
+                </div>
+              )}
+              <div>
+                <label className="field-label" htmlFor="followupText">
+                  Mensagem
+                </label>
+                <textarea
+                  id="followupText"
+                  name="followupText"
+                  value={followupText}
+                  onChange={(e) => setFollowupText(e.target.value)}
+                  rows={3}
+                  maxLength={640}
+                  className="input min-h-[84px] leading-relaxed"
+                />
+              </div>
+              <div>
+                <p className="field-label">Botões de link</p>
+                <ButtonsEditor prefix="followupButton" rows={followupButtons} onChange={setFollowupButtons} />
+              </div>
+            </div>
+          )}
+        </Step>
+
+        <Step n={gate ? 6 : 5} title="Resposta pública" hint="Aparece embaixo do comentário, para todo mundo ver que funciona.">
           <label className="flex items-center gap-2.5 text-sm">
             <input
               type="checkbox"
@@ -283,7 +345,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
           )}
         </Step>
 
-        <Step n={gate ? 6 : 5} title="Nome do fluxo" hint="Só para você achar depois.">
+        <Step n={gate ? 7 : 6} title="Nome do fluxo" hint="Só para você achar depois.">
           <input name="name" value={name} onChange={(e) => setName(e.target.value)} className="input" required />
         </Step>
 
@@ -361,18 +423,49 @@ export function FlowForm({ template, account, media, edit }: Props) {
               <div className="mt-3 grid gap-2">
                 <Bubble>{renderTemplate(gateText, vars) || "…"}</Bubble>
                 <QuickReply />
-                <p className="text-right text-[12px] text-fg-3">ela toca em “Já segui ✅” sem seguir…</p>
+                <p className="text-right text-[12px] text-fg-3">ela toca em “Já segui” sem seguir…</p>
                 <Bubble>{renderTemplate(nudgeText, vars) || "…"}</Bubble>
                 <QuickReply />
                 <p className="text-right text-[12px] text-ok">…segue e toca de novo → recebe o link</p>
               </div>
             ) : matched ? (
+              <>
               <div className="mt-3 max-w-[92%] rounded-2xl rounded-bl-md bg-panel-2 px-3.5 py-2.5 text-sm whitespace-pre-wrap text-fg [overflow-wrap:anywhere]">
                 {dmPreview || "…"}
-                <span className="mt-2 block border-t border-line pt-2 text-[12px] text-fg-3">
-                  + link do post (a Meta anexa sozinha)
-                </span>
+                {linkButtons.length > 0 && (
+                  <span className="mt-2 grid gap-1 border-t border-line pt-2">
+                    {linkButtons.map((b, i) => (
+                      <span key={i} className="rounded-lg bg-white/[0.06] py-1.5 text-center text-[13px] font-medium text-info">
+                        {b.label || "Abrir o link"}
+                      </span>
+                    ))}
+                  </span>
+                )}
               </div>
+              {followOn && (
+                <div className="mt-2 grid gap-2">
+                  {!gate && (
+                    <span className="ml-1 inline-flex w-fit items-center rounded-full border border-info/40 px-3 py-1.5 text-[13px] text-info">
+                      {followupLabel || "Quero mais"}
+                    </span>
+                  )}
+                  <Bubble>
+                    {renderTemplate(followupText, vars) || "…"}
+                    {followupButtons.filter((b) => b.url.trim()).length > 0 && (
+                      <span className="mt-2 grid gap-1 border-t border-line pt-2">
+                        {followupButtons
+                          .filter((b) => b.url.trim())
+                          .map((b, i) => (
+                            <span key={i} className="rounded-lg bg-white/[0.06] py-1.5 text-center text-[13px] font-medium text-info">
+                              {b.label || "Abrir"}
+                            </span>
+                          ))}
+                      </span>
+                    )}
+                  </Bubble>
+                </div>
+              )}
+              </>
             ) : (
               <p className="mt-3 text-sm text-fg-3">Sem palavra-chave, sem direct.</p>
             )}
@@ -411,5 +504,53 @@ function QuickReply() {
     <span className="ml-1 inline-flex w-fit items-center rounded-full border border-info/40 px-3 py-1.5 text-[13px] text-info">
       Já segui ✅
     </span>
+  );
+}
+
+type ButtonRow = { label: string; url: string };
+
+/** Lista de até 3 botões de link (nome + endereço). */
+function ButtonsEditor({ prefix, rows, onChange }: { prefix: string; rows: ButtonRow[]; onChange: (rows: ButtonRow[]) => void }) {
+  const update = (i: number, field: keyof ButtonRow, value: string) =>
+    onChange(rows.map((row, j) => (j === i ? { ...row, [field]: value } : row)));
+  return (
+    <div className="grid gap-2">
+      {rows.map((row, i) => (
+        <div key={i} className="grid gap-2 sm:grid-cols-[180px_minmax(0,1fr)_auto]">
+          <input
+            name={`${prefix}-label-${i}`}
+            value={row.label}
+            onChange={(e) => update(i, "label", e.target.value)}
+            maxLength={20}
+            placeholder="Nome do botão"
+            aria-label={`Nome do botão ${i + 1}`}
+            className="input"
+          />
+          <input
+            name={`${prefix}-url-${i}`}
+            type="url"
+            value={row.url}
+            onChange={(e) => update(i, "url", e.target.value)}
+            placeholder="https://"
+            aria-label={`Link do botão ${i + 1}`}
+            className="input"
+          />
+          <button
+            type="button"
+            onClick={() => onChange(rows.filter((_, j) => j !== i))}
+            className="btn btn-ghost"
+            aria-label={`Remover botão ${i + 1}`}
+          >
+            <Icon name="trash" />
+          </button>
+        </div>
+      ))}
+      {rows.length < 3 && (
+        <button type="button" onClick={() => onChange([...rows, { label: "", url: "" }])} className="btn btn-sm w-fit">
+          <Icon name="plus" />
+          Adicionar botão
+        </button>
+      )}
+    </div>
   );
 }
