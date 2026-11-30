@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { db } from "./db";
 import { parseKeywords } from "./matching";
 import type { PostTrigger } from "./publisher";
-import { deleteR2Objects, presignR2, r2Enabled, r2KeyFromUrl, r2PublicUrl, R2_MAX_BYTES } from "./r2";
+import { deleteR2Objects, listR2Objects, presignR2, r2Enabled, r2KeyFromUrl, r2PublicUrl, R2_MAX_BYTES } from "./r2";
 
 /* Agenda (Fase 2): criar, listar e cancelar posts agendados. O publicador (publisher.ts) faz o resto. */
 
@@ -291,6 +291,26 @@ export async function cleanupStorage(maxAgeMs = 24 * 60 * 60 * 1000): Promise<nu
   }
   const cutoff = Date.now() - maxAgeMs;
   let removed = 0;
+
+  // R2: mesma regra. O que ainda vai sair (e as capas do histórico) fica; o resto com mais de 24 h é apagado.
+  if (r2Enabled()) {
+    const keepR2 = new Set<string>();
+    for (const post of posts ?? []) {
+      const pending = post.status === "scheduled" || post.status === "publishing";
+      for (const m of (Array.isArray(post.media) ? post.media : []) as { url?: string; preview?: string[]; poster?: string | null }[]) {
+        for (const url of pending ? [m.url, m.poster, ...(m.preview ?? [])] : [m.poster]) {
+          const key = r2KeyFromUrl(url);
+          if (key) keepR2.add(key);
+        }
+      }
+    }
+    const old = (await listR2Objects("painel/")).filter((o) => o.modified.getTime() < cutoff && !keepR2.has(o.key)).map((o) => o.key);
+    if (old.length > 0) {
+      await deleteR2Objects(old);
+      removed += old.length;
+    }
+  }
+
   for (const top of ["painel", "mcp"]) {
     const { data: days } = await db().storage.from("posts").list(top, { limit: 1000 });
     for (const day of days ?? []) {

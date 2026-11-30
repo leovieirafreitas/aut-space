@@ -31,20 +31,28 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 const enc = (value: string) => encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 
 /** Endereço assinado (SigV4 na query) para uma operação em um objeto do bucket. */
-export function presignR2(method: "PUT" | "GET" | "DELETE", key: string, expiresSeconds = 3600, now = new Date()): string {
+export function presignR2(
+  method: "PUT" | "GET" | "DELETE",
+  key: string,
+  expiresSeconds = 3600,
+  now = new Date(),
+  extraQuery: Record<string, string> = {},
+): string {
   const c = r2Config();
   if (!c) throw new Error("R2 não configurado.");
   const host = `${c.accountId}.r2.cloudflarestorage.com`;
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
   const date = amzDate.slice(0, 8);
   const scope = `${date}/auto/s3/aws4_request`;
-  const path = `/${c.bucket}/${key.split("/").map(enc).join("/")}`;
+  // Sem chave = o próprio bucket (usado para listar).
+  const path = key ? `/${c.bucket}/${key.split("/").map(enc).join("/")}` : `/${c.bucket}`;
   const query = [
     ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
     ["X-Amz-Credential", `${c.accessKeyId}/${scope}`],
     ["X-Amz-Date", amzDate],
     ["X-Amz-Expires", String(expiresSeconds)],
     ["X-Amz-SignedHeaders", "host"],
+    ...Object.entries(extraQuery),
   ]
     .map(([k, v]) => `${enc(k)}=${enc(v)}`)
     .sort()
@@ -75,3 +83,27 @@ export async function deleteR2Objects(keys: string[]) {
     keys.map((key) => fetch(presignR2("DELETE", key, 300), { method: "DELETE", cache: "no-store" }).catch(() => null)),
   );
 }
+
+/** Lista os objetos do bucket que começam com `prefix` (até 5.000), com a data de cada um. */
+export async function listR2Objects(prefix: string): Promise<{ key: string; modified: Date }[]> {
+  const found: { key: string; modified: Date }[] = [];
+  let token: string | undefined;
+  for (let page = 0; page < 5; page++) {
+    const query: Record<string, string> = { "list-type": "2", prefix, "max-keys": "1000" };
+    if (token) query["continuation-token"] = token;
+    const res = await fetch(presignR2("GET", "", 300, new Date(), query), { cache: "no-store" });
+    if (!res.ok) throw new Error(`R2: não deu para listar (${res.status}).`);
+    const xml = await res.text();
+    for (const item of xml.match(/<Contents>[\s\S]*?<\/Contents>/g) ?? []) {
+      const key = item.match(/<Key>([\s\S]*?)<\/Key>/)?.[1];
+      const modified = item.match(/<LastModified>(.*?)<\/LastModified>/)?.[1];
+      if (key) found.push({ key: unescapeXml(key), modified: new Date(modified ?? 0) });
+    }
+    token = xml.match(/<NextContinuationToken>(.*?)<\/NextContinuationToken>/)?.[1];
+    if (!token) break;
+  }
+  return found;
+}
+
+const unescapeXml = (value: string) =>
+  value.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
