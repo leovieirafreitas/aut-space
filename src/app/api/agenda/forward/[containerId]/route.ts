@@ -57,6 +57,7 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
     .maybeSingle<{ access_token_enc: string }>();
   if (!account) return NextResponse.json({ error: "Nenhuma conta do Instagram conectada." }, { status: 400 });
 
+  const startedAt = Date.now();
   try {
     const result = await forwardStoredVideo(
       decryptSecret(account.access_token_enc),
@@ -65,6 +66,12 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
       partSize,
       size,
       Date.now() + 240_000,
+    );
+    const seconds = Math.round((Date.now() - startedAt) / 1000);
+    console.log(
+      `[agenda] entrega ${containerId}: ${result.complete ? "completa" : "parcial"} em ${seconds}s, ` +
+        `${Math.round(result.offset / 1048576)} de ${Math.round(size / 1048576)} MB` +
+        (result.retryAfterMs ? " (a Meta pediu para esperar: limite de pedidos)" : ""),
     );
     // Entregue: a Meta já guarda o vídeo. Apaga na hora as partes do nosso armazenamento.
     if (result.complete) {
