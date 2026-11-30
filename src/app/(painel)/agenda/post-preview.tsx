@@ -62,7 +62,7 @@ export function PostPreview({
                   )}
                   <p className="text-[13.5px] text-fg-3">
                     {pending
-                      ? "Este post não tem cópia de prévia guardada."
+                      ? "O vídeo já está guardado na Meta, pronto para sair na hora marcada. Ele não fica no Aut Space."
                       : "A mídia foi apagada do Aut Space depois que o post foi resolvido, para não ocupar espaço."}
                   </p>
                   {permalink && (

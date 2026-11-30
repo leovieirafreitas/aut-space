@@ -112,7 +112,7 @@ export function PostForm() {
 
   /**
    * Reel: o arquivo sobe em partes para o nosso armazenamento e o servidor manda tudo para a Meta de uma vez
-   * (a Meta só junta pedaços que chegam pela mesma conexão). As partes ficam como prévia até o post sair.
+   * (a Meta só junta pedaços que chegam pela mesma conexão). Entregue, as partes são apagadas: quem guarda é a Meta.
    */
   async function uploadReelDirect(file: File): Promise<{ containerId: string; previewUrls: string[]; posterUrl: string | null }> {
     setProgress({ label: "Preparando o envio na Meta…", pct: 0 });
@@ -153,7 +153,8 @@ export function PostForm() {
 
     const poster = await capturePoster(file).catch(() => null);
     const posterUrl = poster ? await putToStorage(poster, "image/jpeg").catch(() => null) : null;
-    return { containerId: started.containerId, previewUrls: parts, posterUrl };
+    // As partes já foram apagadas pelo servidor: o vídeo agora está só na Meta. Fica a capa para a miniatura.
+    return { containerId: started.containerId, previewUrls: [], posterUrl };
   }
 
   async function putToStorage(body: Blob, mime: string): Promise<string> {
@@ -284,8 +285,8 @@ export function PostForm() {
         </button>
         {kind === "REELS" && (
           <p className="field-hint mt-2">
-            O vídeo é entregue para a Meta assim que termina de subir. Vale para publicar agora ou nas próximas 20 horas. A
-            cópia usada na prévia é apagada quando o post sai.
+            O vídeo é entregue para a Meta assim que termina de subir e não fica guardado no Aut Space. A Meta guarda por 24
+            horas, então vale para publicar agora ou nas próximas 20 horas.
           </p>
         )}
       </section>

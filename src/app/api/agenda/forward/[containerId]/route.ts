@@ -15,6 +15,7 @@ const MAX_PART = 50 * 1024 * 1024;
  * Manda para a Meta um vídeo que já está guardado em partes no nosso armazenamento.
  * Tudo sai deste único processo, pela mesma conexão: a Meta não junta pedaços que chegam por caminhos diferentes.
  * Se o tempo acabar antes do fim, devolve { complete: false } e quem chamou chama de novo.
+ * Quando termina, as partes são apagadas: o vídeo passa pelo nosso armazenamento só durante o envio.
  */
 export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/forward/[containerId]">) {
   const { containerId } = await ctx.params;
@@ -65,6 +66,11 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
       size,
       Date.now() + 240_000,
     );
+    // Entregue: a Meta já guarda o vídeo. Apaga na hora as partes do nosso armazenamento.
+    if (result.complete) {
+      const paths = parts.map((p) => decodeURIComponent(p.slice(bucket.length).split("?")[0]));
+      await db().storage.from("posts").remove(paths).catch(() => {});
+    }
     return NextResponse.json(result);
   } catch (err) {
     const cause = err instanceof Error && err.cause instanceof Error ? ` (${err.cause.message})` : "";

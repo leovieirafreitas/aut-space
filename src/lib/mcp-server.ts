@@ -316,7 +316,7 @@ export const mcpHandler = createMcpHandler(
         description:
           "Use quando o vídeo do Reel é um ARQUIVO no computador (não um link). Cria o envio na Meta já com a legenda " +
           "e devolve um script Python pronto: rode o script com o caminho do arquivo para mandar o vídeo direto para a Meta " +
-          "(sem link público) e guardar a prévia. Depois chame agendar_post com tipo reel e `envio`. " +
+          "(sem link público). O vídeo fica guardado na Meta, não no Aut Space. Depois chame agendar_post com tipo reel e `envio`. " +
           "A legenda fica definida aqui. O envio vale 2 horas para subir o arquivo e o post precisa sair em até 20 horas.",
         inputSchema: z.object({
           tamanho_bytes: z.number().int().min(1).max(1024 * 1024 * 1024),
@@ -378,11 +378,10 @@ export const mcpHandler = createMcpHandler(
           ].join("\n");
           return json({
             container_id: containerId,
-            previa: previews.map((p) => p.publicUrl),
             como_enviar:
               "Salve `script_python` num arquivo (ex.: enviar.py) e rode: python3 enviar.py /caminho/do/video.mp4 . " +
               "Ele sobe o arquivo em partes e entrega para a Meta; termina com ENVIO CONCLUIDO. " +
-              "Depois chame agendar_post com tipo \"reel\" e envio = { container_id, previa } (sem midias).",
+              "Depois chame agendar_post com tipo \"reel\" e envio = { container_id } (sem midias).",
             script_python: script,
           });
         } catch (err) {
@@ -454,7 +453,6 @@ export const mcpHandler = createMcpHandler(
               caption: input.legenda ?? null,
               scheduledAt: input.quando ? parseLocalDateTime(input.quando, tz) : null,
               fileName: null,
-              previewUrls: input.envio.previa,
               trigger,
             });
             return json({
