@@ -15,6 +15,7 @@ import {
 } from "./automations";
 import { readFlowForm } from "./flow-input";
 import { TEMPLATES } from "./templates";
+import { loadDashboard } from "./insights";
 
 /*
   Servidor MCP do Aut Space. O Claude (ou outro cliente MCP) conversa com o sistema por estas ferramentas.
@@ -259,6 +260,25 @@ export const mcpHandler = createMcpHandler(
             ultima_vez: c.lastSeenAt,
           })),
         );
+      },
+    );
+
+    server.registerTool(
+      "ver_dados",
+      {
+        title: "Ver dados da conta",
+        description:
+          "Métricas do Instagram nos últimos 7 ou 30 dias (visualizações, alcance, interações por tipo, seguidores, " +
+          "visitas ao perfil), comparadas com o período anterior, o desempenho de cada post e o funil das automações.",
+        inputSchema: z.object({ dias: z.union([z.literal(7), z.literal(30)]).optional() }),
+      },
+      async ({ dias }) => {
+        const data = await loadDashboard(dias ?? 7);
+        if (!data) return fail("Nenhuma conta do Instagram conectada.");
+        return json({
+          ...data,
+          posts: data.posts.map((p) => ({ ...p, caption: p.caption?.slice(0, 120) ?? null, thumbnail: undefined })),
+        });
       },
     );
 

@@ -20,6 +20,7 @@ const TOOLS = [
   ["ligar_fluxo", "Liga ou pausa um fluxo"],
   ["arquivar_fluxo", "Arquiva um fluxo"],
   ["listar_contatos", "Quem interagiu pelos fluxos"],
+  ["ver_dados", "Alcance, interações, seguidores e desempenho de cada post (7 ou 30 dias)"],
 ];
 
 export default function IntegrationsPage(props: PageProps<"/integracoes">) {
