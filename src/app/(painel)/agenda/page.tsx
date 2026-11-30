@@ -2,7 +2,6 @@ import { Suspense } from "react";
 import Link from "next/link";
 import type { Metadata } from "next";
 import { Icon } from "@/components/icons";
-import { MediaThumb } from "@/components/media-thumb";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { listScheduledPosts, type ScheduledPost } from "@/lib/agenda";
@@ -11,6 +10,7 @@ import { applyAccountTimeZone } from "@/lib/timezone";
 import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
 import { cancelPostAction } from "./actions";
+import { PostPreview } from "./post-preview";
 
 export const metadata: Metadata = { title: "Agenda" };
 
@@ -123,13 +123,16 @@ function PostTable({ posts, tzLabel }: { posts: ScheduledPost[]; tzLabel: string
         </thead>
         <tbody>
           {posts.map((p) => {
-            const first = p.media[0];
             const status = STATUS[p.status];
             return (
               <tr key={p.id}>
                 <td className="min-w-[280px]">
                   <div className="flex items-center gap-3">
-                    <MediaThumb src={first?.url ?? null} type={null} className="size-12" />
+                    <PostPreview
+                      kind={KIND[p.kind]}
+                      caption={p.caption}
+                      media={p.media.map((m) => ({ url: m.url, type: m.type, preview: m.preview ?? [], poster: m.poster ?? null }))}
+                    />
                     <div className="min-w-0">
                       <p className="line-clamp-1 max-w-[38ch] text-[13.5px]">{p.caption?.split("\n")[0] || "Sem legenda"}</p>
                       <p className="text-[12px] text-fg-3">

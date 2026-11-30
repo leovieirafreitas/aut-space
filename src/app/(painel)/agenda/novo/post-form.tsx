@@ -41,6 +41,40 @@ async function toJpeg(file: File): Promise<Blob> {
   );
 }
 
+const PREVIEW_PART = 45 * 1024 * 1024;
+
+/** Tira um quadro do vídeo (aos 0,5 s) para servir de capa. null se o navegador não conseguir ler o arquivo. */
+async function capturePoster(file: File): Promise<Blob | null> {
+  const url = URL.createObjectURL(file);
+  try {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    video.src = url;
+    await new Promise<void>((resolve, reject) => {
+      video.onloadeddata = () => resolve();
+      video.onerror = () => reject(new Error("vídeo ilegível"));
+      setTimeout(() => reject(new Error("tempo esgotado")), 15_000);
+    });
+    video.currentTime = Math.min(0.5, (video.duration || 1) / 2);
+    await new Promise<void>((resolve) => {
+      video.onseeked = () => resolve();
+      setTimeout(resolve, 3000);
+    });
+    const scale = Math.min(1, 720 / video.videoWidth);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return await new Promise((resolve) => canvas.toBlob((b) => resolve(b), "image/jpeg", 0.85));
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 /** Data local no formato do campo datetime-local. */
 function localInputValue(date: Date) {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -104,6 +138,33 @@ export function PostForm() {
     return started.containerId;
   }
 
+  async function putToStorage(body: Blob, mime: string): Promise<string> {
+    const target = await createUploadTargetAction(mime, body.size);
+    if (!target.ok) throw new Error(target.error);
+    const res = await fetch(target.uploadUrl, { method: "PUT", headers: { "content-type": mime, "x-upsert": "false" }, body });
+    if (!res.ok) throw new Error("Não deu para guardar a prévia.");
+    return target.publicUrl;
+  }
+
+  /**
+   * Cópia de prévia do Reel (para assistir na Agenda) e capa. Vai em partes de até 45 MB.
+   * Se falhar, o post segue sem prévia: o vídeo já está na Meta.
+   */
+  async function savePreview(file: File): Promise<{ previewUrls: string[]; posterUrl: string | null }> {
+    try {
+      const poster = await capturePoster(file);
+      const posterUrl = poster ? await putToStorage(poster, "image/jpeg") : null;
+      const previewUrls: string[] = [];
+      for (let offset = 0; offset < file.size; offset += PREVIEW_PART) {
+        setProgress({ label: "Guardando a prévia para assistir na Agenda…", pct: Math.round((offset / file.size) * 100) });
+        previewUrls.push(await putToStorage(file.slice(offset, Math.min(offset + PREVIEW_PART, file.size)), "video/mp4"));
+      }
+      return { previewUrls, posterUrl };
+    } catch {
+      return { previewUrls: [], posterUrl: null };
+    }
+  }
+
   /** Imagens e vídeos pequenos: ficam no nosso armazenamento até a publicação. */
   async function uploadToStorage(file: File, index: number, count: number): Promise<{ url: string; type: "image" | "video" }> {
     const isVideo = file.type.startsWith("video/");
@@ -146,6 +207,7 @@ export function PostForm() {
       if (kind === "REELS" && !farAhead) {
         draft.containerId = await uploadReelDirect(files[0]);
         draft.fileName = files[0].name;
+        Object.assign(draft, await savePreview(files[0]));
       } else {
         if (kind === "REELS" && files[0].size > STORAGE_MAX) {
           throw new Error(

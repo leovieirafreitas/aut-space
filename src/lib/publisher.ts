@@ -1,6 +1,7 @@
 import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
+import { removePreviewFiles } from "./agenda";
 import { createMediaContainer, getContainerStatus, getMedia, publishContainer } from "./instagram";
 
 /*
@@ -252,6 +253,8 @@ async function continuePost(token: string, igUserId: string, post: PostRow): Pro
     last_error: null,
     ...(automationId ? { automation_id: automationId } : {}),
   });
+  // A prévia guardada no nosso armazenamento não é mais necessária: o vídeo está no Instagram.
+  await removePreviewFiles(post.media).catch(() => {});
   return "published";
 }
 

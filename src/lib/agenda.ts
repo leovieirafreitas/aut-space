@@ -7,7 +7,14 @@ import type { PostTrigger } from "./publisher";
 /* Agenda (Fase 2): criar, listar e cancelar posts agendados. O publicador (publisher.ts) faz o resto. */
 
 export type PostKind = "IMAGE" | "CAROUSEL" | "REELS" | "STORIES";
-export type MediaInput = { url: string; type: "image" | "video" };
+export type MediaInput = {
+  url: string;
+  type: "image" | "video";
+  /** Reel enviado direto para a Meta: cópia de prévia no nosso armazenamento, em uma ou mais partes. */
+  preview?: string[];
+  /** Capa (JPEG) para a miniatura. */
+  poster?: string | null;
+};
 
 export type NewPost = {
   accountId: string;
@@ -181,7 +188,7 @@ const toPost = (r: Row): ScheduledPost => ({
   id: r.id,
   kind: r.kind,
   caption: r.caption,
-  media: (r.media ?? []).map((m) => ({ url: m.url, type: m.type })),
+  media: (r.media ?? []).map((m) => ({ url: m.url, type: m.type, preview: m.preview ?? [], poster: m.poster ?? null })),
   scheduledAt: r.scheduled_at,
   status: r.status,
   permalink: r.permalink,
@@ -215,6 +222,18 @@ export async function listScheduledPosts(accountId: string, limit = 30): Promise
   return [...(pending.data ?? []), ...(done.data ?? [])].map(toPost);
 }
 
+/** Apaga do nosso armazenamento as cópias de prévia e a capa de um post (depois de publicado ou cancelado). */
+export async function removePreviewFiles(media: unknown) {
+  const paths: string[] = [];
+  for (const m of (Array.isArray(media) ? media : []) as { preview?: string[]; poster?: string | null }[]) {
+    for (const url of [...(m.preview ?? []), m.poster ?? ""]) {
+      const path = url.includes(OUR_BUCKET) ? url.split(OUR_BUCKET)[1] : null;
+      if (path) paths.push(decodeURIComponent(path));
+    }
+  }
+  if (paths.length > 0) await db().storage.from("posts").remove(paths);
+}
+
 /** Cancela um post que ainda não começou a ser publicado. Devolve false se já saiu (ou não existe). */
 export async function cancelScheduledPost(id: string): Promise<boolean> {
   const { data, error } = await db()
@@ -222,8 +241,9 @@ export async function cancelScheduledPost(id: string): Promise<boolean> {
     .update({ status: "canceled" })
     .eq("id", id)
     .eq("status", "scheduled")
-    .select("id");
+    .select("id, media");
   if (error) throw new Error(`Supabase: ${error.message}`);
+  for (const row of data ?? []) await removePreviewFiles(row.media).catch(() => {});
   return (data ?? []).length > 0;
 }
 
@@ -250,8 +270,14 @@ export async function createDirectReel(input: {
   caption: string | null;
   scheduledAt: Date | null;
   fileName: string | null;
+  previewUrls?: string[];
+  posterUrl?: string | null;
   trigger?: NewPost["trigger"];
 }): Promise<{ id: string; scheduledAt: string }> {
+  // Prévia e capa só valem se estiverem no nosso armazenamento.
+  const ours = (url: string) => url.startsWith("https://") && url.includes(OUR_BUCKET);
+  const preview = (input.previewUrls ?? []).filter(ours).slice(0, 25);
+  const poster = input.posterUrl && ours(input.posterUrl) ? input.posterUrl : null;
   const when = input.scheduledAt ?? new Date();
   const delta = when.getTime() - Date.now();
   if (Number.isNaN(delta)) throw new Error("Data inválida.");
@@ -281,7 +307,7 @@ export async function createDirectReel(input: {
       account_id: input.accountId,
       kind: "REELS",
       caption: input.caption?.trim() || null,
-      media: [{ path: null, url: "", type: "video", mime: "video/mp4", direct: true, name: input.fileName }],
+      media: [{ path: null, url: "", type: "video", mime: "video/mp4", direct: true, name: input.fileName, preview, poster }],
       scheduled_at: scheduledAt,
       container_id: input.containerId,
       trigger: buildTrigger(input.trigger),

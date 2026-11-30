@@ -73,6 +73,9 @@ export type PostDraft = {
   /** Reel enviado direto para a Meta. */
   containerId?: string;
   fileName?: string;
+  /** Cópia de prévia (partes) e capa, guardadas no nosso armazenamento. */
+  previewUrls?: string[];
+  posterUrl?: string | null;
   /** Mídias guardadas no nosso armazenamento. */
   media?: MediaInput[];
   trigger?: NewPost["trigger"];
@@ -96,6 +99,8 @@ export async function createPostAction(draft: PostDraft): Promise<Result<{ id: s
         caption: draft.caption,
         scheduledAt,
         fileName: draft.fileName?.slice(0, 120) ?? null,
+        previewUrls: draft.previewUrls,
+        posterUrl: draft.posterUrl,
         trigger: draft.trigger,
       });
       return { ok: true, id: created.id };
