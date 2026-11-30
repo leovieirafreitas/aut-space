@@ -35,7 +35,14 @@ export function FlowForm({ template, account, media, edit }: Props) {
   const [state, formAction, pending] = useActionState<FormState, FormData>(edit ? updateFlowAction : createFlowAction, {});
   const [name, setName] = useState(edit?.name ?? template.defaults.name);
   const [mediaId, setMediaId] = useState(edit?.mediaId ?? media[0]?.id ?? "");
-  const [keywords, setKeywords] = useState(edit?.keywords ?? template.defaults.keywords);
+  // Palavras-chave como etiquetas: digita, Enter (ou vírgula) adiciona.
+  const [tags, setTags] = useState<string[]>(() => parseKeywords(edit?.keywords ?? template.defaults.keywords));
+  const [draft, setDraft] = useState("");
+  const addTags = (text: string) => {
+    const next = parseKeywords([...tags, text].join(","));
+    setTags(next);
+    setDraft("");
+  };
   const [linkUrl, setLinkUrl] = useState(edit?.linkUrl ?? "");
   const [dmText, setDmText] = useState(edit ? edit.dmText.replace(/\n?\{\{\s*link\s*\}\}\s*$/i, "") : template.defaults.dmText);
   const [replyOn, setReplyOn] = useState(edit ? edit.publicReply !== null : true);
@@ -46,7 +53,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
   // Prévia do portão: simular quem já segue ou quem ainda não segue.
   const [simFollows, setSimFollows] = useState(false);
 
-  const parsedKeywords = useMemo(() => parseKeywords(keywords), [keywords]);
+  const parsedKeywords = useMemo(() => parseKeywords([...tags, draft].join(",")), [tags, draft]);
   const exampleComment = testComment || `${parsedKeywords[0] ?? "QUERO"} por favor!`;
   const matched = findKeyword(exampleComment, parsedKeywords);
   const vars = { username: EXAMPLE_USER, link: linkUrl || "https://seulink.com" };
@@ -101,24 +108,43 @@ export function FlowForm({ template, account, media, edit }: Props) {
           )}
         </Step>
 
-        <Step n={2} title="Quais palavras disparam?" hint="Separe por vírgula. Não importa maiúscula, minúscula ou acento.">
-          <input
-            name="keywords"
-            value={keywords}
-            onChange={(e) => setKeywords(e.target.value)}
-            className="input"
-            placeholder="QUERO, LINK, GUIA"
-            required
-          />
-          {parsedKeywords.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {parsedKeywords.map((k) => (
-                <span key={k} className="tag text-fg">
-                  {k}
-                </span>
-              ))}
-            </div>
-          )}
+        <Step n={2} title="Quais palavras disparam?" hint="Digite a palavra e aperte Enter. Não importa maiúscula, minúscula ou acento.">
+          <input type="hidden" name="keywords" value={parsedKeywords.join(", ")} />
+          <div className="input flex min-h-[42px] flex-wrap items-center gap-1.5 py-1.5 focus-within:border-white/40">
+            {tags.map((tag) => (
+              <span key={tag} className="tag gap-1 pr-1 text-fg">
+                {tag}
+                <button
+                  type="button"
+                  onClick={() => setTags(tags.filter((t) => t !== tag))}
+                  className="grid size-4 place-items-center rounded text-fg-3 hover:bg-white/10 hover:text-fg"
+                  aria-label={`Remover ${tag}`}
+                >
+                  <Icon name="x" className="size-3" />
+                </button>
+              </span>
+            ))}
+            <input
+              value={draft}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value.includes(",")) addTags(value);
+                else setDraft(value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (draft.trim()) addTags(draft);
+                } else if (e.key === "Backspace" && !draft && tags.length) {
+                  setTags(tags.slice(0, -1));
+                }
+              }}
+              onBlur={() => draft.trim() && addTags(draft)}
+              placeholder={tags.length ? "Adicionar outra…" : "Ex.: QUERO e Enter"}
+              aria-label="Nova palavra-chave"
+              className="min-w-[140px] flex-1 border-0 bg-transparent p-1 text-[14px] text-fg outline-none placeholder:text-fg-3"
+            />
+          </div>
         </Step>
 
         <Step

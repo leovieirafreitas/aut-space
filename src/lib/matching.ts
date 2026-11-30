@@ -31,7 +31,8 @@ export function parseKeywords(input: string): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const raw of input.split(/[,\n]/)) {
-    const keyword = raw.trim().replace(/^#/, "");
+    // Tira # e pontuação das pontas: "#QUERO!" e "quero." viram "QUERO" e "quero".
+    const keyword = raw.trim().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
     const key = normalize(keyword);
     if (!key || seen.has(key)) continue;
     seen.add(key);
