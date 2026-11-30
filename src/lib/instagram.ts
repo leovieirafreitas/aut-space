@@ -468,6 +468,7 @@ export async function forwardStoredVideo(
 ): Promise<{ complete: boolean; offset: number }> {
   const CHUNK = 16 * 1024 * 1024;
   let resets = 0;
+  let failures = 0;
   let last = -1;
   for (;;) {
     const offset = await getUploadOffset(token, containerId);
@@ -489,8 +490,13 @@ export async function forwardStoredVideo(
       const sent = await uploadContainerChunk(token, containerId, chunk, offset, fileSize);
       if (sent.complete) return { complete: true, offset: fileSize };
     } catch (err) {
+      if (!(err instanceof InstagramApiError)) throw err;
       // 412 = a Meta espera outro ponto de início: a próxima volta pergunta de novo e acerta.
-      if (!(err instanceof InstagramApiError) || err.status !== 412) throw err;
+      // Outros erros às vezes vêm mesmo com o pedaço aceito (visto no último pedaço): confere antes de desistir.
+      if (err.status !== 412) {
+        if ((await getUploadOffset(token, containerId)) >= fileSize) return { complete: true, offset: fileSize };
+        if (++failures > 2) throw err;
+      }
     }
   }
 }
