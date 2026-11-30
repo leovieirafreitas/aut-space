@@ -361,7 +361,8 @@ export const mcpHandler = createMcpHandler(
               como_enviar:
                 "Rode o comando trocando o caminho do arquivo (o endereço vale 2 horas). Depois chame agendar_post com tipo " +
                 '"reel", midias = [{ url: video_url, tipo: "video" }], a legenda, a data e, se houver, capa_url e fluxo. ' +
-                "Não use `envio` neste caso. Pode agendar com qualquer antecedência; o arquivo é apagado depois de publicado.",
+                "Não use `envio` neste caso. Para POSTAR AGORA, chame agendar_post SEM `quando`: o post sai em instantes. " +
+                "Com `quando`, agenda com qualquer antecedência. Nos dois casos o arquivo é apagado do armazenamento depois de publicado.",
             });
           } catch (err) {
             return fail(`Não deu para preparar o envio: ${err instanceof Error ? err.message : "erro desconhecido"}`);
@@ -438,9 +439,10 @@ export const mcpHandler = createMcpHandler(
     server.registerTool(
       "agendar_post",
       {
-        title: "Agendar ou publicar post",
+        title: "Publicar agora ou agendar post",
         description:
-          "Agenda (ou publica na hora) uma foto, carrossel, Reel ou story no Instagram. " +
+          "Publica AGORA (sem `quando`) ou agenda (com `quando`) uma foto, carrossel, Reel ou story no Instagram. " +
+          "Se o usuário pedir para postar direto, não passe `quando`. " +
           "As mídias vão por endereço https público (imagem em JPEG, vídeo em MP4). Se o vídeo do Reel é um arquivo no " +
           "computador, use antes preparar_envio_video e passe `envio` aqui. " +
           "Foto = 1 imagem; reel = 1 vídeo; story = 1 imagem ou vídeo; carrossel = 2 a 10 itens. " +
