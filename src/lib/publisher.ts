@@ -19,7 +19,7 @@ const PROCESSING_TIMEOUT = 30 * 60 * 1000;
 /** Com quanta antecedência a mídia é enviada para a Meta (o container dela vale 24 h). */
 const PREPARE_AHEAD = 20 * 60 * 60 * 1000;
 
-type MediaItem = { path: string; url: string; type: "image" | "video"; mime: string };
+type MediaItem = { path: string; url: string; type: "image" | "video"; mime: string; cover?: string | null };
 
 export type PostTrigger = {
   template: string;
@@ -177,7 +177,13 @@ async function startPost(token: string, igUserId: string, post: PostRow, early =
 
   const params: Record<string, string | boolean> =
     post.kind === "REELS"
-      ? { media_type: "REELS", video_url: first.url, caption, share_to_feed: post.share_to_feed }
+      ? {
+          media_type: "REELS",
+          video_url: first.url,
+          caption,
+          share_to_feed: post.share_to_feed,
+          ...(first.cover ? { cover_url: first.cover } : {}),
+        }
       : post.kind === "STORIES"
         ? first.type === "video"
           ? { media_type: "STORIES", video_url: first.url }

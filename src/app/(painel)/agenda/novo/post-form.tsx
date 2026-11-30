@@ -85,6 +85,9 @@ export function PostForm() {
   const fileInput = useRef<HTMLInputElement>(null);
   const [kind, setKind] = useState<Kind>("REELS");
   const [files, setFiles] = useState<File[]>([]);
+  const coverInput = useRef<HTMLInputElement>(null);
+  const [cover, setCover] = useState<File | null>(null);
+  const coverPreview = useMemo(() => (cover ? URL.createObjectURL(cover) : null), [cover]);
   const [caption, setCaption] = useState("");
   const [mode, setMode] = useState<"now" | "later">("later");
   // Começa em daqui a 1 hora, no relógio de quem está usando.
@@ -106,6 +109,7 @@ export function PostForm() {
   function pickKind(next: Kind) {
     setKind(next);
     setFiles([]);
+    setCover(null);
     setError(null);
     if (next === "STORIES") setFlowOn(false);
   }
@@ -116,7 +120,9 @@ export function PostForm() {
    */
   async function uploadReelDirect(file: File): Promise<{ containerId: string; previewUrls: string[]; posterUrl: string | null }> {
     setProgress({ label: "Preparando o envio na Meta…", pct: 0 });
-    const started = await startReelUploadAction(caption, true);
+    // Capa escolhida: sobe primeiro, porque a Meta recebe o endereço dela junto com o pedido do envio.
+    const coverUrl = cover ? await putToStorage(await toJpeg(cover), "image/jpeg") : null;
+    const started = await startReelUploadAction(caption, true, coverUrl);
     if (!started.ok) throw new Error(started.error);
 
     const parts: string[] = [];
@@ -151,8 +157,12 @@ export function PostForm() {
       await new Promise((r) => setTimeout(r, 5000 * errors));
     }
 
-    const poster = await capturePoster(file).catch(() => null);
-    const posterUrl = poster ? await putToStorage(poster, "image/jpeg").catch(() => null) : null;
+    // Miniatura na Agenda: a capa escolhida, ou um quadro do próprio vídeo.
+    let posterUrl = coverUrl;
+    if (!posterUrl) {
+      const poster = await capturePoster(file).catch(() => null);
+      posterUrl = poster ? await putToStorage(poster, "image/jpeg").catch(() => null) : null;
+    }
     // As partes já foram apagadas pelo servidor: o vídeo agora está só na Meta. Fica a capa para a miniatura.
     return { containerId: started.containerId, previewUrls: [], posterUrl };
   }
@@ -216,6 +226,7 @@ export function PostForm() {
         }
         draft.media = [];
         for (let i = 0; i < files.length; i++) draft.media.push(await uploadToStorage(files[i], i, files.length));
+        if (kind === "REELS" && cover) draft.media[0].cover = await putToStorage(await toJpeg(cover), "image/jpeg");
       }
       setProgress({ label: "Salvando na Agenda…", pct: 100 });
       const created = await createPostAction(draft);
@@ -283,6 +294,44 @@ export function PostForm() {
             )}
           </span>
         </button>
+        {kind === "REELS" && (
+          <div className="mt-3 flex items-center gap-3">
+            <input
+              ref={coverInput}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                setCover(e.target.files?.[0] ?? null);
+                e.target.value = "";
+              }}
+            />
+            {coverPreview ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={coverPreview} alt="Capa escolhida" className="h-20 w-[45px] flex-none rounded-md border border-line object-cover" />
+            ) : (
+              <span className="grid h-20 w-[45px] flex-none place-items-center rounded-md border border-dashed border-line-2 text-fg-3">
+                <Icon name="image" />
+              </span>
+            )}
+            <div className="min-w-0">
+              <p className="text-[13.5px] font-medium">Capa do Reel (opcional)</p>
+              <p className="text-[12.5px] text-fg-3">
+                {cover ? cover.name : "Imagem vertical 9:16 (1080 x 1920). Sem capa, o Instagram usa um quadro do vídeo."}
+              </p>
+              <div className="mt-1.5 flex gap-2">
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => coverInput.current?.click()}>
+                  {cover ? "Trocar capa" : "Escolher capa"}
+                </button>
+                {cover && (
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setCover(null)}>
+                    Tirar
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
         {kind === "REELS" && (
           <p className="field-hint mt-2">
             O vídeo é entregue para a Meta assim que termina de subir e não fica guardado no Aut Space. A Meta guarda por 24

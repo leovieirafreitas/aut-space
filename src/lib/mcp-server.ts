@@ -310,6 +310,30 @@ export const mcpHandler = createMcpHandler(
     const KINDS: Record<string, PostKind> = { foto: "IMAGE", carrossel: "CAROUSEL", reel: "REELS", story: "STORIES" };
     const KIND_LABEL: Record<PostKind, string> = { IMAGE: "foto", CAROUSEL: "carrossel", REELS: "reel", STORIES: "story" };
     server.registerTool(
+      "preparar_capa",
+      {
+        title: "Preparar capa do Reel",
+        description:
+          "Use quando a capa do Reel é um ARQUIVO de imagem no computador. Devolve um comando curl para enviar a imagem " +
+          "(precisa ser JPEG; no Mac, converta PNG com: sips -s format jpeg capa.png --out capa.jpg) e o `capa_url` " +
+          "para passar em preparar_envio_video ou agendar_post. Capa ideal: vertical 9:16, 1080 x 1920.",
+        inputSchema: z.object({ tamanho_bytes: z.number().int().min(1).max(8 * 1024 * 1024) }),
+      },
+      async ({ tamanho_bytes }) => {
+        try {
+          const target = await createUploadTarget("image/jpeg", tamanho_bytes);
+          return json({
+            capa_url: target.publicUrl,
+            comando: `curl -sS -X PUT -H "content-type: image/jpeg" -H "x-upsert: false" --data-binary @/caminho/da/capa.jpg "${target.uploadUrl}"`,
+            como_usar: "Rode o comando trocando o caminho do arquivo. Depois passe capa_url em preparar_envio_video (arquivo) ou agendar_post (link).",
+          });
+        } catch (err) {
+          return fail(`Não deu para preparar a capa: ${err instanceof Error ? err.message : "erro desconhecido"}`);
+        }
+      },
+    );
+
+    server.registerTool(
       "preparar_envio_video",
       {
         title: "Preparar envio de vídeo do computador",
@@ -321,9 +345,11 @@ export const mcpHandler = createMcpHandler(
         inputSchema: z.object({
           tamanho_bytes: z.number().int().min(1).max(1024 * 1024 * 1024),
           legenda: z.string().max(2200).optional(),
+          capa_url: z.string().url().optional().describe("Capa do Reel: endereço https público de um JPEG (ou o capa_url de preparar_capa)."),
         }),
       },
-      async ({ tamanho_bytes, legenda }) => {
+      async ({ tamanho_bytes, legenda, capa_url }) => {
+        if (capa_url && !capa_url.startsWith("https://")) return fail("A capa precisa estar em um endereço https público.");
         const account = await firstAccountWithToken();
         if (!account) return fail("Nenhuma conta do Instagram conectada.");
         try {
@@ -332,6 +358,7 @@ export const mcpHandler = createMcpHandler(
             upload_type: "resumable",
             caption: legenda ?? "",
             share_to_feed: true,
+            ...(capa_url ? { cover_url: capa_url } : {}),
           });
           const PART = 45 * 1024 * 1024;
           const previews: { uploadUrl: string; publicUrl: string }[] = [];
@@ -378,6 +405,7 @@ export const mcpHandler = createMcpHandler(
           ].join("\n");
           return json({
             container_id: containerId,
+            capa: capa_url ? "definida (passe o mesmo capa_url em agendar_post para ela aparecer na Agenda)" : "nenhuma: o Instagram usa um quadro do vídeo",
             como_enviar:
               "Salve `script_python` num arquivo (ex.: enviar.py) e rode: python3 enviar.py /caminho/do/video.mp4 . " +
               "Ele sobe o arquivo em partes e entrega para a Meta; termina com ENVIO CONCLUIDO. " +
@@ -405,6 +433,11 @@ export const mcpHandler = createMcpHandler(
         inputSchema: z.object({
           tipo: z.enum(["foto", "carrossel", "reel", "story"]),
           midias: z.array(z.object({ url: z.string().url(), tipo: z.enum(["imagem", "video"]) })).max(10).optional(),
+          capa_url: z
+            .string()
+            .url()
+            .optional()
+            .describe("Só para reel: capa em JPEG num endereço https público (ou o capa_url de preparar_capa)."),
           envio: z
             .object({ container_id: z.string().regex(/^\d{5,30}$/), previa: z.array(z.string().url()).max(25).optional() })
             .optional()
@@ -453,6 +486,7 @@ export const mcpHandler = createMcpHandler(
               caption: input.legenda ?? null,
               scheduledAt: input.quando ? parseLocalDateTime(input.quando, tz) : null,
               fileName: null,
+              posterUrl: input.capa_url ?? null,
               trigger,
             });
             return json({
@@ -469,6 +503,7 @@ export const mcpHandler = createMcpHandler(
             return fail(`Não deu para agendar: ${err instanceof Error ? err.message : "erro desconhecido"}`);
           }
         }
+        if (input.capa_url && input.tipo !== "reel") return fail("capa_url só vale para tipo reel.");
         if (!input.midias?.length) return fail("Faltou `midias` (links https) ou `envio` (arquivo enviado com preparar_envio_video).");
         const midias = input.midias;
         try {
@@ -476,7 +511,11 @@ export const mcpHandler = createMcpHandler(
             accountId: account.id,
             kind: KINDS[input.tipo],
             caption: input.legenda ?? null,
-            media: midias.map((m) => ({ url: m.url, type: m.tipo === "video" ? "video" : "image" })),
+            media: midias.map((m, i) => ({
+              url: m.url,
+              type: m.tipo === "video" ? ("video" as const) : ("image" as const),
+              ...(i === 0 && input.capa_url ? { cover: input.capa_url } : {}),
+            })),
             scheduledAt: input.quando ? parseLocalDateTime(input.quando, tz) : null,
             trigger,
           });

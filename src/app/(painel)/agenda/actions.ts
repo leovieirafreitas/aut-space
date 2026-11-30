@@ -14,6 +14,7 @@ import {
 } from "@/lib/agenda";
 import { db } from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
+import { env } from "@/lib/env";
 import { createMediaContainer, getContainerStatus } from "@/lib/instagram";
 
 export async function cancelPostAction(formData: FormData) {
@@ -48,7 +49,11 @@ const message = (err: unknown) => (err instanceof Error ? err.message : "Algo de
 export type Result<T> = ({ ok: true } & T) | { ok: false; error: string };
 
 /** 1º passo do envio direto: cria na Meta o container do Reel que vai receber o vídeo. */
-export async function startReelUploadAction(caption: string, shareToFeed: boolean): Promise<Result<{ containerId: string }>> {
+export async function startReelUploadAction(
+  caption: string,
+  shareToFeed: boolean,
+  coverUrl?: string | null,
+): Promise<Result<{ containerId: string }>> {
   await requireSession();
   try {
     if (caption.length > 2200) return { ok: false, error: "A legenda pode ter até 2.200 caracteres." };
@@ -58,6 +63,8 @@ export async function startReelUploadAction(caption: string, shareToFeed: boolea
       upload_type: "resumable",
       caption,
       share_to_feed: shareToFeed,
+      // Capa escolhida: só aceita arquivo do nosso próprio armazenamento.
+      ...(coverUrl && coverUrl.startsWith(`${env.supabaseUrl}/storage/v1/object/public/posts/`) ? { cover_url: coverUrl } : {}),
     });
     return { ok: true, containerId };
   } catch (err) {

@@ -14,6 +14,8 @@ export type MediaInput = {
   preview?: string[];
   /** Capa (JPEG) para a miniatura. */
   poster?: string | null;
+  /** Capa escolhida para o Reel (JPEG público). Vai para o Instagram como capa do vídeo. */
+  cover?: string | null;
 };
 
 export type NewPost = {
@@ -107,6 +109,12 @@ export function validatePost(post: NewPost): string | null {
   if (kind === "STORIES" && media.length !== 1) return "Story: mande 1 imagem ou 1 vídeo por vez.";
   if (kind === "CAROUSEL" && (media.length < 2 || media.length > 10)) return "Carrossel: de 2 a 10 itens.";
   if ((post.caption?.length ?? 0) > 2200) return "A legenda pode ter até 2.200 caracteres.";
+  for (const m of media) {
+    if (!m.cover) continue;
+    if (kind !== "REELS") return "Capa só vale para Reel.";
+    const coverProblem = checkMediaUrl(m.cover);
+    if (coverProblem) return `Capa: ${coverProblem}`;
+  }
   if (post.scheduledAt) {
     const delta = post.scheduledAt.getTime() - Date.now();
     if (Number.isNaN(delta)) return "Data inválida.";
@@ -143,13 +151,15 @@ export async function createScheduledPost(post: NewPost): Promise<{ id: string; 
   const scheduledAt = (post.scheduledAt ?? new Date()).toISOString();
   const media = await Promise.all(
     post.media.map(async (m) => {
+      // A capa do Reel também serve de miniatura na Agenda.
+      const extra = m.cover ? { cover: m.cover, poster: m.cover } : {};
       if (m.url.includes(OUR_BUCKET)) {
-        return { path: m.url.split(OUR_BUCKET)[1] ?? null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg" };
+        return { path: m.url.split(OUR_BUCKET)[1] ?? null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg", ...extra };
       }
       const copy = await mirrorMedia(m);
       return copy
-        ? { path: copy.path, url: copy.url, type: m.type, mime: copy.mime, source: m.url }
-        : { path: null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg" };
+        ? { path: copy.path, url: copy.url, type: m.type, mime: copy.mime, source: m.url, ...extra }
+        : { path: null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg", ...extra };
     }),
   );
   const { data, error } = await db()

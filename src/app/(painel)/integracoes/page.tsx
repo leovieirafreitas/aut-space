@@ -21,6 +21,7 @@ const TOOLS = [
   ["ligar_fluxo", "Liga ou pausa um fluxo"],
   ["arquivar_fluxo", "Arquiva um fluxo"],
   ["listar_contatos", "Quem interagiu pelos fluxos"],
+  ["preparar_capa", "Envia a imagem de capa de um Reel"],
   ["preparar_envio_video", "Envia um vídeo do computador direto para a Meta (sem link público)"],
   ["agendar_post", "Agenda ou publica foto, carrossel, Reel ou story (com fluxo opcional)"],
   ["listar_agendados", "Posts agendados, publicados e com falha"],
