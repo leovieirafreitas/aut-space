@@ -372,8 +372,14 @@ async function processGateComment(input: {
   try {
     follows = await getFollowStatus(token, comment.fromId);
   } catch (err) {
-    await finish({ dm_status: "failed", dm_error: `Conferir se segue: ${errorMessage(err)}`, reply_status: "skipped" });
-    return "failed";
+    // Quem nunca mandou mensagem para a conta ainda não deu consentimento: a Meta não deixa ler o perfil
+    // (erro #230). Nesse caso vai o pedido com o botão "Já segui"; quando a pessoa toca, abre a conversa
+    // e o portão consegue conferir se ela segue.
+    if (!/\(#230\)|consent/i.test(errorMessage(err))) {
+      await finish({ dm_status: "failed", dm_error: `Conferir se segue: ${errorMessage(err)}`, reply_status: "skipped" });
+      return "failed";
+    }
+    follows = false;
   }
 
   // Já tem portão aberto e ainda não segue: não manda outro pedido (nada de spam).
