@@ -20,3 +20,16 @@ export function formatDate(date: Date): string {
 export function daysUntil(date: Date, now = Date.now()): number {
   return Math.ceil((date.getTime() - now) / DAY);
 }
+
+const dateTimeFormat = new Intl.DateTimeFormat("pt-BR", {
+  day: "numeric",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: TIME_ZONE,
+});
+
+/** "29 nov, 20:15" no horário de Brasília. */
+export function formatDateTime(date: Date): string {
+  return dateTimeFormat.format(date).replace(/\./g, "").replace(" de ", " ");
+}

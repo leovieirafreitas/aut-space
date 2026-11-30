@@ -2,7 +2,7 @@ import { Suspense, type ReactNode } from "react";
 import { Brand } from "@/components/brand";
 import { Icon } from "@/components/icons";
 import { getSession } from "@/lib/session";
-import { PanelNav } from "./nav";
+import { PanelNav, PanelNavLinks } from "./nav";
 
 export default function PanelLayout({ children }: { children: ReactNode }) {
   return (
@@ -11,7 +11,9 @@ export default function PanelLayout({ children }: { children: ReactNode }) {
         <div className="wrap flex h-[58px] items-center gap-6">
           <Brand href="/contas" />
           <div className="hidden lg:block">
-            <PanelNav />
+            <Suspense fallback={<PanelNavLinks pathname={null} />}>
+              <PanelNav />
+            </Suspense>
           </div>
           <div className="ml-auto">
             <Suspense>
@@ -20,7 +22,9 @@ export default function PanelLayout({ children }: { children: ReactNode }) {
           </div>
         </div>
         <div className="wrap pb-2 lg:hidden">
-          <PanelNav />
+          <Suspense fallback={<PanelNavLinks pathname={null} />}>
+            <PanelNav />
+          </Suspense>
         </div>
       </header>
       {children}

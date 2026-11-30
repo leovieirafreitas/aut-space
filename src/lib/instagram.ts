@@ -80,6 +80,17 @@ export async function graphGet(path: string, token: string, params: Record<strin
   return readJson(res, `GET /${path}`);
 }
 
+/** Chamada POST autenticada na Graph API, com corpo JSON. */
+export async function graphPost(path: string, token: string, body: Record<string, unknown>): Promise<Json> {
+  const res = await fetch(graphUrl(path), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  return readJson(res, `POST /${path}`);
+}
+
 /** 1. URL para onde mandamos a pessoa entrar (Instagram ou Facebook) e escolher as contas. */
 export function buildAuthorizeUrl({ state }: { state: string }): string {
   const url = new URL(`https://www.facebook.com/${env.graphVersion}/dialog/oauth`);
@@ -166,6 +177,110 @@ const PROFILE_FIELDS = "id,username,name,profile_picture_url,followers_count,fol
 function numberOrNull(value: unknown): number | null {
   const n = Number(value);
   return value == null || Number.isNaN(n) ? null : n;
+}
+
+export type InstagramMedia = {
+  id: string;
+  caption: string | null;
+  mediaType: string | null;
+  productType: string | null;
+  mediaUrl: string | null;
+  thumbnailUrl: string | null;
+  permalink: string | null;
+  timestamp: string | null;
+  commentsCount: number | null;
+  likeCount: number | null;
+};
+
+const MEDIA_FIELDS =
+  "id,caption,media_type,media_product_type,media_url,thumbnail_url,permalink,timestamp,comments_count,like_count";
+
+const str = (value: unknown) => (typeof value === "string" ? value : null);
+
+function toMedia(item: Json): InstagramMedia {
+  return {
+    id: String(item.id),
+    caption: str(item.caption),
+    mediaType: str(item.media_type),
+    productType: str(item.media_product_type),
+    mediaUrl: str(item.media_url),
+    thumbnailUrl: str(item.thumbnail_url),
+    permalink: str(item.permalink),
+    timestamp: str(item.timestamp),
+    commentsCount: numberOrNull(item.comments_count),
+    likeCount: numberOrNull(item.like_count),
+  };
+}
+
+/** Posts mais recentes da conta (do mais novo para o mais velho). */
+export async function listMedia(token: string, igUserId: string, limit = 24): Promise<InstagramMedia[]> {
+  const json = await graphGet(`${igUserId}/media`, token, { fields: MEDIA_FIELDS, limit: String(limit) });
+  return (Array.isArray(json.data) ? (json.data as Json[]) : []).map(toMedia);
+}
+
+/** Um post específico. */
+export async function getMedia(token: string, mediaId: string): Promise<InstagramMedia> {
+  return toMedia(await graphGet(mediaId, token, { fields: MEDIA_FIELDS }));
+}
+
+export type InstagramComment = {
+  id: string;
+  text: string;
+  timestamp: string;
+  /** IGSID de quem comentou. */
+  fromId: string | null;
+  username: string | null;
+};
+
+/**
+ * Uma página de comentários de primeiro nível, do mais novo para o mais velho (50 por página).
+ * A Meta não deixa filtrar por data: quem chama decide até onde paginar.
+ */
+export async function listComments(
+  token: string,
+  mediaId: string,
+  after?: string,
+): Promise<{ comments: InstagramComment[]; next: string | null }> {
+  const params: Record<string, string> = { fields: "id,text,timestamp,username,from{id,username}", limit: "50" };
+  if (after) params.after = after;
+  const json = await graphGet(`${mediaId}/comments`, token, params);
+  const data = Array.isArray(json.data) ? (json.data as Json[]) : [];
+  const paging = (json.paging ?? {}) as Json;
+  const cursors = (paging.cursors ?? {}) as Json;
+  return {
+    comments: data.map((item) => {
+      const from = (item.from ?? {}) as Json;
+      return {
+        id: String(item.id),
+        text: str(item.text) ?? "",
+        timestamp: str(item.timestamp) ?? "",
+        fromId: from.id != null ? String(from.id) : null,
+        username: str(from.username) ?? str(item.username),
+      };
+    }),
+    next: paging.next && typeof cursors.after === "string" ? cursors.after : null,
+  };
+}
+
+/**
+ * Resposta privada: manda um direct para quem comentou.
+ * Regras da Meta: uma por comentário, até 7 dias depois do comentário, 750 por hora por conta.
+ */
+export async function sendPrivateReply(token: string, igUserId: string, commentId: string, text: string) {
+  const json = await graphPost(`${igUserId}/messages`, token, {
+    recipient: { comment_id: commentId },
+    message: { text },
+  });
+  return {
+    recipientId: json.recipient_id != null ? String(json.recipient_id) : null,
+    messageId: json.message_id != null ? String(json.message_id) : null,
+  };
+}
+
+/** Resposta pública embaixo do comentário. */
+export async function replyToComment(token: string, commentId: string, message: string) {
+  const json = await graphPost(`${commentId}/replies`, token, { message });
+  return { id: json.id != null ? String(json.id) : null };
 }
 
 /** 6. Perfil de uma conta profissional do Instagram. */

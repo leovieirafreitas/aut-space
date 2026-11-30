@@ -191,6 +191,45 @@
     overflow-wrap: anywhere;
   }
 
+  /* Campos de formulário */
+  .input {
+    display: block;
+    width: 100%;
+    min-height: 42px;
+    padding: 0 14px;
+    border-radius: 12px;
+    border: 1px solid var(--line-2);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--fg);
+    font: 400 14px/1.5 var(--font-sans);
+    transition:
+      border-color 0.2s,
+      background 0.2s;
+  }
+  .input::placeholder {
+    color: var(--fg-3);
+  }
+  .input:focus {
+    outline: none;
+    border-color: rgba(255, 255, 255, 0.4);
+    background: rgba(255, 255, 255, 0.05);
+  }
+  textarea.input {
+    resize: vertical;
+  }
+  .field-label {
+    display: block;
+    margin-bottom: 6px;
+    font: 500 11px/1 var(--font-mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--fg-3);
+  }
+  .btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
   /* Texto corrido das páginas legais */
   .legal {
     color: var(--fg-2);

@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { Icon, type IconName } from "@/components/icons";
+import { Notice } from "@/components/notice";
 import { getSession } from "@/lib/session";
 import { listAccounts, type Account } from "@/lib/accounts";
 import { INSTAGRAM_PERMISSIONS, type InstagramPermission } from "@/lib/instagram";
@@ -223,26 +224,6 @@ function Stat({ label, value }: { label: string; value: string }) {
     <div className="px-5 py-3.5 [&+&]:border-l [&+&]:border-line">
       <dt className="font-mono text-[10.5px] tracking-[0.1em] text-fg-3 uppercase">{label}</dt>
       <dd className="mt-1 text-lg font-medium tabular-nums">{value}</dd>
-    </div>
-  );
-}
-
-function Notice({
-  tone,
-  icon,
-  className = "",
-  children,
-}: {
-  tone: "ok" | "err";
-  icon: IconName;
-  className?: string;
-  children: React.ReactNode;
-}) {
-  const colors = tone === "ok" ? "border-ok/25 bg-ok/5 [&>svg]:text-ok" : "border-err/30 bg-err/5 [&>svg]:text-err";
-  return (
-    <div role="status" className={`flex items-start gap-3 rounded-xl border px-4 py-3 text-sm ${colors} ${className}`}>
-      <Icon name={icon} className="mt-0.5 size-4" />
-      <span className="min-w-0 break-words">{children}</span>
     </div>
   );
 }
