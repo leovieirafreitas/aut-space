@@ -230,8 +230,15 @@ export async function runAutomations(options: { automationId?: string; accountId
   await loadMetaPause();
   const startPace = metaPace();
   if (startPace === "parado") return report;
-  /** "Verificar agora" de um fluxo: ignora o ritmo (mas nunca o bloqueio da Meta). */
-  const manual = Boolean(options.automationId);
+  /** "Verificar agora" de um fluxo (ou de uma conta): ignora o ritmo (mas nunca o bloqueio da Meta). */
+  const manual = Boolean(options.automationId || options.accountId);
+
+  // Comentários que ficaram "em andamento" (o envio foi interrompido no meio): voltam para a fila.
+  try {
+    await recoverStalePending();
+  } catch (err) {
+    report.errors.push({ automationId: "recuperacao", error: errorMessage(err) });
+  }
 
   let query = db()
     .from("automations")
@@ -434,6 +441,38 @@ export async function runAutomations(options: { automationId?: string; accountId
   else if (report.errors.length === 0) await clearMetaPauseLevel();
 
   return report;
+}
+
+/**
+ * Um comentário fica "pending" só durante o envio. Se continua assim depois de 5 min, o envio foi interrompido
+ * (servidor reiniciado, tempo esgotado): apaga a reserva e faz o fluxo reler os comentários desde aquele momento,
+ * para a pessoa ainda receber. Só banco, nenhum pedido à Meta.
+ */
+async function recoverStalePending() {
+  const { data: stale } = await db()
+    .from("automation_runs")
+    .select("id, automation_id, commented_at, created_at")
+    .eq("dm_status", "pending")
+    .lt("created_at", new Date(Date.now() - 5 * 60_000).toISOString())
+    .gt("created_at", new Date(Date.now() - PRIVATE_REPLY_WINDOW).toISOString())
+    .limit(50)
+    .returns<{ id: string; automation_id: string; commented_at: string | null; created_at: string }[]>();
+  if (!stale?.length) return;
+  const rewind = new Map<string, number>();
+  for (const run of stale) {
+    const at = new Date(run.commented_at ?? run.created_at).getTime();
+    rewind.set(run.automation_id, Math.min(rewind.get(run.automation_id) ?? Infinity, at));
+  }
+  await db().from("automation_runs").delete().in("id", stale.map((r) => r.id)).eq("dm_status", "pending");
+  for (const [id, at] of rewind) {
+    // A leitura já volta 15 min sozinha (OVERLAP_MS); recua o resto para alcançar o comentário.
+    await db()
+      .from("automations")
+      .update({ last_polled_at: new Date(at - 60_000 + OVERLAP_MS).toISOString() })
+      .eq("id", id)
+      .gt("last_polled_at", new Date(at - 60_000 + OVERLAP_MS).toISOString());
+  }
+  console.log(`[gatilhos] ${stale.length} comentário(s) interrompido(s) voltaram para a fila`);
 }
 
 async function acquireLock(automationId: string): Promise<boolean> {
