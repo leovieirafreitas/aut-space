@@ -27,6 +27,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
+    const publisherStart = Date.now();
     let publisher;
     try {
       publisher = await runPublisher();
@@ -35,13 +36,14 @@ export async function GET(request: NextRequest) {
       console.error("[agenda] erro:", err instanceof Error ? err.message : err);
       publisher = { error: "falha na agenda" };
     }
+    const publisherMs = Date.now() - publisherStart;
     // O direct (story, "Já segui") é conferido a cada 2 s durante toda a rodada, em paralelo com a leitura dos comentários.
     const [report, fastGateRounds] = await Promise.all([runAutomations(), watchFollowGates(startedAt + 9_500)]);
     if (report.errors.length > 0 || report.failed > 0) {
       console.error("[gatilhos] execução com problemas:", { failed: report.failed, errors: report.errors });
     }
     console.log(`[gatilhos] rodada em ${((Date.now() - startedAt) / 1000).toFixed(1)}s: ${report.automations} fluxos, ${report.sent} directs`);
-    return NextResponse.json({ ...report, publisher, fastGateRounds });
+    return NextResponse.json({ ...report, publisher, fastGateRounds, publisherMs, totalMs: Date.now() - startedAt });
   } catch (err) {
     console.error("[gatilhos] erro:", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "falha ao rodar os gatilhos" }, { status: 500 });

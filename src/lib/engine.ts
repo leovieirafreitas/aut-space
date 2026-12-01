@@ -101,6 +101,8 @@ export type EngineReport = {
   gateNudged: number;
   /** Mensagens seguintes enviadas. */
   followups: number;
+  /** Quanto tempo (ms) cada etapa levou, para diagnóstico. */
+  timings?: Record<string, number>;
   errors: { automationId: string; error: string }[];
 };
 
@@ -157,7 +159,17 @@ export async function runAutomations(options: { automationId?: string; accountId
       report.errors.push({ automationId: options.automationId ?? "seguinte", error: errorMessage(err) });
     }
   };
-  await direct();
+  const timings: Record<string, number> = {};
+  report.timings = timings;
+  const clock = async <T,>(label: string, work: () => Promise<T>): Promise<T> => {
+    const start = Date.now();
+    try {
+      return await work();
+    } finally {
+      timings[label] = (timings[label] ?? 0) + (Date.now() - start);
+    }
+  };
+  await clock("direct", direct);
 
   // 2º os comentários: vários fluxos ao mesmo tempo (um por um, 36 fluxos levavam quase 1 minuto).
   const processFlow = async (automation: AutomationRow) => {
@@ -167,7 +179,7 @@ export async function runAutomations(options: { automationId?: string; accountId
     if (automation.template === STORY_TEMPLATE) return;
     report.automations++;
 
-    if (!(await acquireLock(automation.id))) {
+    if (!(await clock("trava", () => acquireLock(automation.id)))) {
       report.skippedLocked++;
       return;
     }
@@ -178,7 +190,7 @@ export async function runAutomations(options: { automationId?: string; accountId
       if (!dmBudget.has(account.id)) dmBudget.set(account.id, privateReplyBudget(account.id));
 
       const pollStartedAt = new Date();
-      const comments = await fetchNewComments(token, automation);
+      const comments = await clock("meta_comentarios", () => fetchNewComments(token, automation));
       const candidates = comments
         .filter((c) => c.fromId !== account.ig_user_id && c.username !== account.username)
         .map((c) => ({ comment: c, keyword: findKeyword(c.text, automation.keywords) }))
@@ -224,7 +236,9 @@ export async function runAutomations(options: { automationId?: string; accountId
   const worker = async () => {
     for (let next = queue.shift(); next; next = queue.shift()) await processFlow(next);
   };
+  const flowsStart = Date.now();
   await Promise.all(Array.from({ length: Math.min(FLOW_CONCURRENCY, queue.length) }, worker));
+  timings.comentarios_total = Date.now() - flowsStart;
 
   // Quem comentou agora e caiu no portão (ou ganhou mensagem seguinte) já pode ter respondido: confere de novo.
   if (report.gated > 0 || report.sent > 0) await direct();
