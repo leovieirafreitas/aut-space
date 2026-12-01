@@ -35,12 +35,12 @@ export async function GET(request: NextRequest) {
       console.error("[agenda] erro:", err instanceof Error ? err.message : err);
       publisher = { error: "falha na agenda" };
     }
-    const report = await runAutomations();
+    // O direct (story, "Já segui") é conferido a cada 2 s durante toda a rodada, em paralelo com a leitura dos comentários.
+    const [report, fastGateRounds] = await Promise.all([runAutomations(), watchFollowGates(startedAt + 9_500)]);
     if (report.errors.length > 0 || report.failed > 0) {
       console.error("[gatilhos] execução com problemas:", { failed: report.failed, errors: report.errors });
     }
-    // Até a próxima rodada (10 s), confere o "Já segui" a cada 2 s.
-    const fastGateRounds = await watchFollowGates(startedAt + 9_500);
+    console.log(`[gatilhos] rodada em ${((Date.now() - startedAt) / 1000).toFixed(1)}s: ${report.automations} fluxos, ${report.sent} directs`);
     return NextResponse.json({ ...report, publisher, fastGateRounds });
   } catch (err) {
     console.error("[gatilhos] erro:", err instanceof Error ? err.message : err);

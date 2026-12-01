@@ -548,6 +548,14 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
     }
 
     for (const gate of gates) {
+      // Só mexe em quem tem o que fazer: um "Já segui" novo, ou um recente ainda sendo conferido.
+      // Quem está parado não gera nenhuma operação no banco (com centenas de pessoas no portão, isso pesava).
+      const seen = lastFromPerson.get(gate.commenter_id);
+      const hasNewTap = Boolean(seen && seen.id !== gate.last_user_message_id);
+      const lastTapAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
+      const stillChecking = Boolean(gate.last_user_message_id) && now - lastTapAt <= GATE_CHECK_AFTER_TAP_MS;
+      if (!hasNewTap && !stillChecking) continue;
+
       // Trava a pessoa enquanto cuida dela: duas rodadas ao mesmo tempo nunca mandam a mesma mensagem.
       const fresh = await claimGate(gate.id);
       if (!fresh) continue;
