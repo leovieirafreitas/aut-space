@@ -12,6 +12,8 @@ type Props = {
   template: {
     id: string;
     gate: boolean;
+    /** Gatilho é a resposta a um story: não tem post nem resposta pública. */
+    story?: boolean;
     defaults: { name: string; keywords: string; dmText: string; publicReply: string; gateText?: string; nudgeText?: string };
   };
   account: { id: string; username: string };
@@ -39,7 +41,10 @@ const EXAMPLE_USER = "ana.silva";
 export function FlowForm({ template, account, media, edit }: Props) {
   const [state, formAction, pending] = useActionState<FormState, FormData>(edit ? updateFlowAction : createFlowAction, {});
   const [name, setName] = useState(edit?.name ?? template.defaults.name);
-  const [mediaId, setMediaId] = useState(edit?.mediaId ?? media[0]?.id ?? "");
+  const story = Boolean(template.story);
+  /** Sem a etapa do post, as etapas seguintes sobem um número. */
+  const step = (n: number) => (story ? n - 1 : n);
+  const [mediaId, setMediaId] = useState(story ? "story" : (edit?.mediaId ?? media[0]?.id ?? ""));
   // Palavras-chave como etiquetas: digita, Enter (ou vírgula) adiciona.
   const [tags, setTags] = useState<string[]>(() => parseKeywords(edit?.keywords ?? template.defaults.keywords));
   const [draft, setDraft] = useState("");
@@ -62,7 +67,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
     edit?.followupButtons?.length ? edit.followupButtons : [{ label: "Falar no WhatsApp", url: "" }],
   );
   const [dmText, setDmText] = useState(edit ? edit.dmText.replace(/\n?\{\{\s*link\s*\}\}\s*$/i, "") : template.defaults.dmText);
-  const [replyOn, setReplyOn] = useState(edit ? edit.publicReply !== null : true);
+  const [replyOn, setReplyOn] = useState(story ? false : edit ? edit.publicReply !== null : true);
   const [publicReply, setPublicReply] = useState(edit?.publicReply ?? template.defaults.publicReply);
   const [testComment, setTestComment] = useState("");
   // Grade com os 12 posts mais recentes; os outros ficam na janela "Ver mais posts".
@@ -75,7 +80,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
 
   const parsedKeywords = useMemo(() => parseKeywords([...tags, draft].join(",")), [tags, draft]);
   const exampleComment = testComment || `${parsedKeywords[0] ?? "QUERO"} por favor!`;
-  const matched = findKeyword(exampleComment, parsedKeywords);
+  const matched = story && parsedKeywords.length === 0 ? "qualquer resposta" : findKeyword(exampleComment, parsedKeywords);
   const vars = { username: EXAMPLE_USER, link: linkUrl || "https://seulink.com" };
   // Com botões, o link vai nos botões: o texto aparece sem o {{link}}.
   const linkButtons = buttons.filter((b) => b.url.trim());
@@ -91,6 +96,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
       <input type="hidden" name="mediaId" value={mediaId} />
 
       <div className="grid content-start gap-4">
+        {!story && (
         <Step n={1} title="Qual post?" hint={`Os posts mais recentes de @${account.username}. Use “Ver mais posts” para os antigos.`}>
           {media.length === 0 ? (
             <p className="text-sm text-fg-3">Nenhum post encontrado nessa conta.</p>
@@ -142,8 +148,17 @@ export function FlowForm({ template, account, media, edit }: Props) {
             </p>
           )}
         </Step>
+        )}
 
-        <Step n={2} title="Quais palavras disparam?" hint="Digite a palavra e aperte Enter. Não importa maiúscula, minúscula ou acento.">
+        <Step
+          n={step(2)}
+          title={story ? "Quais respostas disparam?" : "Quais palavras disparam?"}
+          hint={
+            story
+              ? "Deixe sem palavra para valer para qualquer resposta ao story. Ou digite a palavra e aperte Enter."
+              : "Digite a palavra e aperte Enter. Não importa maiúscula, minúscula ou acento."
+          }
+        >
           <input type="hidden" name="keywords" value={parsedKeywords.join(", ")} />
           <div className="flex gap-2">
             <input
@@ -193,12 +208,12 @@ export function FlowForm({ template, account, media, edit }: Props) {
               ))}
             </ul>
           ) : (
-            <p className="field-hint">Nenhuma palavra ainda.</p>
+            <p className="field-hint">{story ? "Sem palavra: vale para qualquer resposta ao story." : "Nenhuma palavra ainda."}</p>
           )}
         </Step>
 
         <Step
-          n={3}
+          n={step(3)}
           title={gate ? "O link (para quem segue)" : "O direct"}
           hint={
             gate
@@ -227,7 +242,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
 
         {gate && (
           <Step
-            n={4}
+            n={step(4)}
             title="O portão (para quem ainda não segue)"
             hint="Essas mensagens vão com o botão “Já segui”. Quando a pessoa toca, o Aut Space confere se ela segue: segue → recebe o link; não segue → recebe o lembrete com o botão de novo."
           >
@@ -265,7 +280,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
         )}
 
         <Step
-          n={gate ? 5 : 4}
+          n={step(gate ? 5 : 4)}
           title="Mensagem seguinte (opcional)"
           hint={
             gate
@@ -323,6 +338,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
           )}
         </Step>
 
+        {!story && (
         <Step n={gate ? 6 : 5} title="Resposta pública" hint="Aparece embaixo do comentário, para todo mundo ver que funciona.">
           <label className="flex items-center gap-2.5 text-sm">
             <input
@@ -344,8 +360,9 @@ export function FlowForm({ template, account, media, edit }: Props) {
             />
           )}
         </Step>
+        )}
 
-        <Step n={gate ? 7 : 6} title="Nome do fluxo" hint="Só para você achar depois.">
+        <Step n={story ? 4 : gate ? 7 : 6} title="Nome do fluxo" hint="Só para você achar depois.">
           <input name="name" value={name} onChange={(e) => setName(e.target.value)} className="input" required />
         </Step>
 
@@ -361,7 +378,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
             <Icon name={edit ? "check" : "bolt"} />
             {edit ? (pending ? "Salvando…" : "Salvar alterações") : pending ? "Ativando…" : "Ativar fluxo"}
           </button>
-          <span className="text-sm text-fg-3">{edit ? "As mudanças valem a partir da próxima rodada." : "Vale para comentários feitos a partir de agora."}</span>
+          <span className="text-sm text-fg-3">{edit ? "As mudanças valem a partir da próxima rodada." : story ? "Vale para respostas a story feitas a partir de agora." : "Vale para comentários feitos a partir de agora."}</span>
         </div>
       </div>
 
@@ -369,7 +386,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
         <p className="section-title">Prévia ao vivo</p>
         <div className="card mt-3 overflow-hidden">
           <div className="border-b border-line p-4">
-            <p className="text-[12px] font-medium text-fg-3">Comentário no post</p>
+            <p className="text-[12px] font-medium text-fg-3">{story ? "Resposta ao seu story" : "Comentário no post"}</p>
             <div className="mt-3 flex items-start gap-2.5">
               <span className="grid size-7 flex-none place-items-center rounded-full bg-panel-2 font-mono text-[9px]">AS</span>
               <div className="min-w-0 text-sm">
@@ -385,7 +402,7 @@ export function FlowForm({ template, account, media, edit }: Props) {
             </div>
             <p className={`mt-3 inline-flex items-center gap-1.5 text-[12px] ${matched ? "text-ok" : "text-fg-3"}`}>
               <Icon name={matched ? "check" : "x"} className="size-3" />
-              {matched ? `bateu com “${matched}”` : "não bate com nenhuma palavra"}
+              {matched ? (matched === "qualquer resposta" ? "vale para qualquer resposta" : `bateu com “${matched}”`) : "não bate com nenhuma palavra"}
             </p>
             {matched && replyOn && publicReply && (
               <div className="mt-3 flex items-start gap-2.5 pl-6">

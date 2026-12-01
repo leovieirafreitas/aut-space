@@ -73,7 +73,7 @@ async function Content({ searchParams }: { searchParams: PageProps<"/fluxos/novo
         </Notice>
       ) : (
         <FlowForm
-          template={{ id: template.id, gate: template.gate ?? false, defaults: template.defaults! }}
+          template={{ id: template.id, gate: template.gate ?? false, story: template.story ?? false, defaults: template.defaults! }}
           account={{ id: account.id, username: account.username }}
           media={media}
         />

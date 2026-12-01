@@ -181,12 +181,13 @@ export const mcpHandler = createMcpHandler(
         description:
           "Cria um fluxo de comentário → direct num post. Use listar_modelos e listar_posts antes. " +
           "Em mensagem, use {{username}} para o @ da pessoa. Botões abrem links (até 3). " +
-          "No modelo follow_gate (link só para seguidores), mensagem_portao e lembrete são obrigatórios.",
+          "No modelo follow_gate (link só para seguidores), mensagem_portao e lembrete são obrigatórios. " +
+          "No modelo story_reply (quem responde o story recebe o direct) não há post nem resposta pública.",
         inputSchema: z.object({
-          modelo: z.enum(["link", "nudge", "follow_gate", "gift_followers", "custom"]),
-          post_id: z.string(),
+          modelo: z.enum(["link", "nudge", "follow_gate", "gift_followers", "story_reply", "custom"]),
+          post_id: z.string().optional().describe("ID do post (listar_posts). Não usar no modelo story_reply."),
           nome: z.string().min(1).max(80),
-          palavras: z.array(z.string()).min(1).max(20),
+          palavras: z.array(z.string()).max(20).describe("No story_reply pode ser vazio: vale para qualquer resposta ao story."),
           mensagem: z.string().min(1).max(1000),
           botoes: z.array(z.object({ nome: z.string().max(20), link: z.string().url() })).max(3).optional(),
           resposta_publica: z.string().max(300).optional(),
@@ -207,7 +208,9 @@ export const mcpHandler = createMcpHandler(
         const form = new FormData();
         form.set("template", input.modelo);
         form.set("accountId", account.id);
-        form.set("mediaId", input.post_id);
+        if (input.modelo !== "story_reply" && !input.post_id) return fail("Faltou o post_id (use listar_posts).");
+        if (input.modelo !== "story_reply" && input.palavras.length === 0) return fail("Coloque pelo menos uma palavra-chave.");
+        form.set("mediaId", input.post_id ?? "");
         form.set("name", input.nome);
         form.set("keywords", input.palavras.join(","));
         form.set("dmText", input.mensagem);

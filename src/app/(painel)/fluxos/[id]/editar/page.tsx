@@ -64,7 +64,7 @@ async function Content({ params }: { params: PageProps<"/fluxos/[id]/editar">["p
         </Notice>
       )}
       <FlowForm
-        template={{ id: template.id, gate: template.gate ?? false, defaults: template.defaults! }}
+        template={{ id: template.id, gate: template.gate ?? false, story: template.story ?? false, defaults: template.defaults! }}
         account={{ id: account.id, username: account.username }}
         media={media}
         edit={{

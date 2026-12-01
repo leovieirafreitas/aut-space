@@ -1,6 +1,7 @@
 import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
+import { STORY_MEDIA_ID } from "./templates";
 import { getMedia, listMedia, listMediaPage, type InstagramMedia } from "./instagram";
 
 /* Leitura e escrita dos gatilhos, execuções e contatos para as telas do painel. */
@@ -194,8 +195,11 @@ export type NewAutomation = {
 
 /** Cria o gatilho já com os dados do post (miniatura, legenda, link) copiados da Meta. */
 export async function createAutomation(input: NewAutomation): Promise<string> {
-  const token = await accountToken(input.accountId);
-  const media = await getMedia(token, input.mediaId);
+  // Fluxo de story não tem post: nada para buscar na Meta.
+  const media =
+    input.mediaId === STORY_MEDIA_ID
+      ? { id: STORY_MEDIA_ID, permalink: null, caption: null, thumbnailUrl: null, mediaUrl: null, mediaType: "STORY" }
+      : await getMedia(await accountToken(input.accountId), input.mediaId);
   const row = check(
     await db()
       .from("automations")
@@ -251,7 +255,7 @@ export async function updateAutomation(id: string, input: NewAutomation) {
     await db().from("automations").select("media_id").eq("id", id).single<{ media_id: string }>(),
   );
   let mediaFields = {};
-  if (current && current.media_id !== input.mediaId) {
+  if (current && current.media_id !== input.mediaId && input.mediaId !== STORY_MEDIA_ID) {
     const media = await getMedia(await accountToken(input.accountId), input.mediaId);
     mediaFields = {
       media_id: media.id,

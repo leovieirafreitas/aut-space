@@ -57,6 +57,7 @@ const GATE_TEMPLATES = new Set(["follow_gate", "gift_followers"]);
 export const GATE_BUTTON = "Já segui ✅";
 const GATE_BUTTON_FALLBACK = '\n\nDepois de seguir, me responde "Já segui" aqui 👇';
 const isGate = (template: string) => GATE_TEMPLATES.has(template);
+const STORY_TEMPLATE = "story_reply";
 /** Só o toque em "Já segui" (ou a pessoa escrevendo "segui") faz o sistema responder no portão. */
 const isGateTap = (text: string | null) => text != null && normalize(text).includes("segui");
 /** Depois do último "Já segui", confere se a pessoa seguiu por até 15 min (só leitura, nenhuma mensagem). */
@@ -136,6 +137,8 @@ export async function runAutomations(options: { automationId?: string } = {}): P
   for (const automation of data ?? []) {
     const account = automation.accounts;
     if (!account || account.status === "expired") continue;
+    // Fluxos de story não leem comentários: são atendidos pelo direct, mais abaixo.
+    if (automation.template === STORY_TEMPLATE) continue;
     report.automations++;
 
     if (!(await acquireLock(automation.id))) {
@@ -194,6 +197,11 @@ export async function runAutomations(options: { automationId?: string } = {}): P
     await runFollowGates(report, tokens, options.automationId);
   } catch (err) {
     report.errors.push({ automationId: options.automationId ?? "portao", error: errorMessage(err) });
+  }
+  try {
+    await runStoryReplies(report, tokens, (data ?? []).filter((a) => a.template === STORY_TEMPLATE));
+  } catch (err) {
+    report.errors.push({ automationId: options.automationId ?? "story", error: errorMessage(err) });
   }
   try {
     await runFollowups(report, tokens, options.automationId);
@@ -841,4 +849,104 @@ export async function watchFollowGates(deadline: number): Promise<number> {
     rounds++;
   }
   return rounds;
+}
+
+/**
+ * Resposta a story: quem responde um story da conta (com a palavra-chave, ou qualquer resposta quando o fluxo
+ * não tem palavra) recebe o link no direct. A resposta chega como mensagem na conversa, então a janela de 24 h
+ * está aberta. Um link por pessoa por fluxo.
+ */
+async function runStoryReplies(report: EngineReport, tokens: Map<string, string>, automations: AutomationRow[]) {
+  const byAccount = new Map<string, AutomationRow[]>();
+  for (const a of automations) {
+    if (!a.accounts || a.accounts.status === "expired") continue;
+    byAccount.set(a.account_id, [...(byAccount.get(a.account_id) ?? []), a]);
+  }
+
+  for (const [accountId, flows] of byAccount) {
+    const account = flows[0].accounts!;
+    if (!tokens.has(accountId)) tokens.set(accountId, decryptSecret(account.access_token_enc));
+    const token = tokens.get(accountId)!;
+    report.automations += flows.length;
+
+    const conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    for (const conversation of conversations) {
+      for (const message of conversation.messages) {
+        if (!message.storyReply || !message.fromId || message.fromId === account.ig_user_id) continue;
+        const sentAt = new Date(message.createdTime).getTime();
+        if (!sentAt || Date.now() - sentAt > MESSAGING_WINDOW) continue;
+
+        // Primeiro fluxo que serve: os com palavra-chave têm prioridade sobre o "qualquer resposta".
+        const ordered = [...flows].sort((a, b) => Number(a.keywords.length === 0) - Number(b.keywords.length === 0));
+        for (const flow of ordered) {
+          if (sentAt < new Date(flow.starts_at).getTime()) continue;
+          const keyword = flow.keywords.length === 0 ? "(qualquer resposta)" : findKeyword(message.text ?? "", flow.keywords);
+          if (!keyword) continue;
+
+          // Reserva a mensagem: duas rodadas nunca respondem a mesma resposta.
+          const { data: claimed, error } = await db()
+            .from("automation_runs")
+            .upsert(
+              {
+                automation_id: flow.id,
+                account_id: flow.account_id,
+                comment_id: message.id,
+                media_id: flow.media_id,
+                commenter_id: message.fromId,
+                commenter_username: message.fromUsername,
+                comment_text: message.text ?? "(resposta ao story)",
+                commented_at: message.createdTime,
+                keyword,
+              },
+              { onConflict: "comment_id", ignoreDuplicates: true },
+            )
+            .select("id");
+          if (error) throw new Error(`Supabase: ${error.message}`);
+          const runId = claimed?.[0]?.id as string | undefined;
+          if (!runId) break;
+          const finish = (fields: Record<string, unknown>) => db().from("automation_runs").update(fields).eq("id", runId);
+          report.matched++;
+
+          const { count } = await db()
+            .from("automation_runs")
+            .select("id", { count: "exact", head: true })
+            .eq("automation_id", flow.id)
+            .eq("commenter_id", message.fromId)
+            .eq("dm_status", "sent");
+          const contact = (dmSent: boolean) =>
+            db().rpc("record_contact", {
+              p_account_id: accountId,
+              p_ig_scoped_id: message.fromId,
+              p_username: message.fromUsername,
+              p_automation_id: flow.id,
+              p_comment_text: message.text,
+              p_dm_sent: dmSent,
+            });
+          if ((count ?? 0) > 0) {
+            await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
+            await contact(false);
+            report.duplicates++;
+            break;
+          }
+
+          try {
+            const vars = linkVars(flow, message.fromUsername);
+            const sent = await deliverLink(token, account.ig_user_id, message.fromId, flow, vars);
+            if (flow.followup_text) {
+              await sendFollowup(token, account.ig_user_id, message.fromId, flow, vars);
+              report.followups++;
+            }
+            await finish({ dm_status: "sent", dm_message_id: sent.messageId, dm_error: null, reply_status: "skipped" });
+            await contact(true);
+            report.sent++;
+          } catch (err) {
+            await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
+            await contact(false);
+            report.failed++;
+          }
+          break;
+        }
+      }
+    }
+  }
 }

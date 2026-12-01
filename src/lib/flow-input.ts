@@ -1,7 +1,7 @@
 import "server-only";
 import { db } from "./db";
 import { parseKeywords } from "./matching";
-import { getTemplate } from "./templates";
+import { getTemplate, STORY_MEDIA_ID } from "./templates";
 import type { NewAutomation } from "./automations";
 
 /* Validação de um fluxo vindo de formulário (painel) ou de FormData montado pelo MCP. */
@@ -14,7 +14,8 @@ export async function readFlowForm(formData: FormData): Promise<{ flow: NewAutom
   if (!template?.available) return { error: "Esse modelo ainda não está disponível." };
 
   const accountId = text(formData, "accountId");
-  const mediaId = text(formData, "mediaId");
+  const story = Boolean(template.story);
+  const mediaId = story ? STORY_MEDIA_ID : text(formData, "mediaId");
   const name = text(formData, "name");
   const keywords = parseKeywords(text(formData, "keywords"));
   let dmText = text(formData, "dmText");
@@ -26,14 +27,16 @@ export async function readFlowForm(formData: FormData): Promise<{ flow: NewAutom
   const followupLabel = followOn ? text(formData, "followupLabel") : "";
   const followupButtons = followOn ? readButtons(formData, "followupButton") : { list: [] };
   if ("error" in followupButtons) return followupButtons;
-  const replyOn = formData.get("publicReplyEnabled") === "on";
+  // Resposta a story acontece no direct: não existe comentário para responder em público.
+  const replyOn = !story && formData.get("publicReplyEnabled") === "on";
   const publicReplyText = replyOn ? text(formData, "publicReplyText") : "";
   const gateText = template.gate ? text(formData, "gateText") : "";
   const nudgeText = template.gate ? text(formData, "nudgeText") : "";
 
   if (!name) return { error: "Dê um nome para o fluxo." };
   if (!mediaId) return { error: "Escolha o post ou Reel." };
-  if (keywords.length === 0) return { error: "Coloque pelo menos uma palavra-chave." };
+  // No story, sem palavra-chave = vale para qualquer resposta.
+  if (keywords.length === 0 && !story) return { error: "Coloque pelo menos uma palavra-chave." };
   if (keywords.length > 20) return { error: "Use no máximo 20 palavras-chave." };
   if (!dmText) return { error: template.gate ? "Escreva a mensagem com o link (para quem já segue)." : "Escreva a mensagem do direct." };
   if (template.gate && !gateText) return { error: "Escreva a mensagem para quem ainda não segue." };

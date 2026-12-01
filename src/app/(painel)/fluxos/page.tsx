@@ -105,7 +105,7 @@ async function FlowList({ searchParams }: { searchParams: PageProps<"/fluxos">["
                         1 post <Icon name="external" className="size-3.5" />
                       </a>
                     ) : (
-                      <span className="text-fg-2">1 post</span>
+                      <span className="text-fg-2">{flow.mediaType === "STORY" ? "Respostas aos stories" : "1 post"}</span>
                     )}
                   </td>
                   <td className="text-right font-medium tabular-nums">{flow.stats.sent}</td>

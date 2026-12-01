@@ -32,6 +32,8 @@ export type Template = {
   blockedReason?: string;
   /** Portão de seguidor: o link só sai para quem segue a conta. */
   gate?: boolean;
+  /** Gatilho é a resposta a um story (não tem post nem resposta pública). */
+  story?: boolean;
   /** Não aparece na grade (ex.: "Começar do zero"). */
   hidden?: boolean;
   defaults?: {
@@ -148,12 +150,19 @@ export const TEMPLATES: Template[] = [
   {
     id: "story_reply",
     title: "Resposta a story",
-    description: "Quem responde o seu story com a palavra recebe o link no direct.",
+    description:
+      "Quem responde o seu story recebe o link no direct. Pode valer para qualquer resposta ou só para quem mandar a palavra-chave.",
     goal: "Engajar o público",
     trigger: "Story",
     icon: "cal",
-    available: false,
-    blockedReason: NEEDS_REPLIES,
+    available: true,
+    story: true,
+    defaults: {
+      name: "Resposta a story",
+      keywords: "",
+      dmText: "Oi {{username}}! Que bom que você respondeu 💜 Aqui está o link 👇\n{{link}}",
+      publicReply: "",
+    },
   },
 ];
 
@@ -168,5 +177,8 @@ TEMPLATES.push({
   hidden: true,
   defaults: { name: "Novo fluxo", keywords: "", dmText: "", publicReply: "" },
 });
+
+/** Fluxos de story não têm post: este valor ocupa o lugar do ID do post. */
+export const STORY_MEDIA_ID = "story";
 
 export const getTemplate = (id: string | undefined | null) => TEMPLATES.find((t) => t.id === id) ?? null;
