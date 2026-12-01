@@ -2,14 +2,16 @@ import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
 import {
+  getConversationMessages,
   getFollowStatus,
   listComments,
-  listRecentConversations,
+  listConversationHeads,
   replyToComment,
   sendMessage,
   sendPrivateReply,
   sendPrivateReplyMessage,
   buttonTemplate,
+  type ConversationSummary,
   type InstagramComment,
   type LinkButton,
 } from "./instagram";
@@ -64,6 +66,39 @@ const FLOW_CONCURRENCY = 8;
 const isGateTap = (text: string | null) => text != null && normalize(text).includes("segui");
 /** Depois do último "Já segui", confere se a pessoa seguiu por até 15 min (só leitura, nenhuma mensagem). */
 const GATE_CHECK_AFTER_TAP_MS = 15 * 60 * 1000;
+
+/** Conversas com novidade, lidas uma vez por conta em cada rodada e divididas entre story, portão e mensagem seguinte. */
+type DirectCache = Map<string, Promise<ConversationSummary[]>>;
+
+/** Até quando já olhamos o direct de cada conta (fica na memória do servidor entre as rodadas). */
+const directSeenAt = new Map<string, number>();
+/** Sem memória (servidor recém-ligado), olha as conversas mexidas nos últimos 2 minutos. */
+const DIRECT_FALLBACK_WINDOW = 2 * 60 * 1000;
+/** Folga para não perder mensagem que chegou no instante da leitura anterior. */
+const DIRECT_OVERLAP = 20 * 1000;
+
+/**
+ * Lê o direct em duas etapas, porque listar conversas já com as mensagens leva mais de 10 s na Meta:
+ * 1) lista só id e data das 20 conversas mais recentes (rápido);
+ * 2) busca as mensagens apenas das que mudaram desde a última leitura.
+ * Quem responde um story ou toca em "Já segui" sobe para o topo da lista, então aparece aqui.
+ */
+function recentDirect(cache: DirectCache, token: string, igUserId: string, accountId: string): Promise<ConversationSummary[]> {
+  let pending = cache.get(accountId);
+  if (!pending) {
+    pending = (async () => {
+      const heads = await listConversationHeads(token, igUserId, 20);
+      const since = (directSeenAt.get(accountId) ?? Date.now() - DIRECT_FALLBACK_WINDOW) - DIRECT_OVERLAP;
+      const changed = heads.filter((h) => h.updatedAt > since).slice(0, 20);
+      const conversations = await Promise.all(changed.map((h) => getConversationMessages(token, h.id)));
+      const newest = Math.max(0, ...heads.map((h) => h.updatedAt));
+      if (newest > 0) directSeenAt.set(accountId, Math.max(directSeenAt.get(accountId) ?? 0, newest));
+      return conversations;
+    })();
+    cache.set(accountId, pending);
+  }
+  return pending;
+}
 
 type AutomationRow = {
   id: string;
@@ -143,18 +178,20 @@ export async function runAutomations(options: { automationId?: string; accountId
 
   // 1º o direct, que é onde a pessoa está esperando: resposta a story, "Já segui" e mensagem seguinte.
   const direct = async () => {
+    // As três etapas olham as mesmas conversas: uma leitura só por conta, por rodada.
+    const cache: DirectCache = new Map();
     try {
-      await runStoryReplies(report, tokens, (data ?? []).filter((a) => a.template === STORY_TEMPLATE));
+      await runStoryReplies(report, tokens, (data ?? []).filter((a) => a.template === STORY_TEMPLATE), cache);
     } catch (err) {
       report.errors.push({ automationId: options.automationId ?? "story", error: errorMessage(err) });
     }
     try {
-      await runFollowGates(report, tokens, options.automationId, options.accountId);
+      await runFollowGates(report, tokens, options.automationId, options.accountId, cache);
     } catch (err) {
       report.errors.push({ automationId: options.automationId ?? "portao", error: errorMessage(err) });
     }
     try {
-      await runFollowups(report, tokens, options.automationId, options.accountId);
+      await runFollowups(report, tokens, options.automationId, options.accountId, cache);
     } catch (err) {
       report.errors.push({ automationId: options.automationId ?? "seguinte", error: errorMessage(err) });
     }
@@ -510,7 +547,13 @@ type GateRow = {
  * e, dentro das 24h da Meta, confere se já segue. Segue → manda o link. Não segue → lembrete
  * (um por resposta da pessoa).
  */
-async function runFollowGates(report: EngineReport, tokens: Map<string, string>, automationId?: string, onlyAccountId?: string) {
+async function runFollowGates(
+  report: EngineReport,
+  tokens: Map<string, string>,
+  automationId?: string,
+  onlyAccountId?: string,
+  cache: DirectCache = new Map(),
+) {
   const now = Date.now();
 
   // Portões velhos demais são encerrados.
@@ -544,9 +587,9 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
 
     // Última mensagem de cada pessoa nas conversas recentes.
     // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
-    let conversations: Awaited<ReturnType<typeof listRecentConversations>>;
+    let conversations: ConversationSummary[];
     try {
-      conversations = await listRecentConversations(token, account.ig_user_id, 50);
+      conversations = await recentDirect(cache, token, account.ig_user_id, accountId);
     } catch (err) {
       report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
       continue;
@@ -785,7 +828,13 @@ type FollowupRow = {
 };
 
 /** Mensagens seguintes pendentes: quando a pessoa toca/responde no direct, manda a mensagem seguinte. */
-async function runFollowups(report: EngineReport, tokens: Map<string, string>, automationId?: string, onlyAccountId?: string) {
+async function runFollowups(
+  report: EngineReport,
+  tokens: Map<string, string>,
+  automationId?: string,
+  onlyAccountId?: string,
+  cache: DirectCache = new Map(),
+) {
   const now = Date.now();
   await db()
     .from("followups")
@@ -815,9 +864,9 @@ async function runFollowups(report: EngineReport, tokens: Map<string, string>, a
     if (!tokens.has(accountId)) tokens.set(accountId, decryptSecret(account.access_token_enc));
     const token = tokens.get(accountId)!;
     // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
-    let conversations: Awaited<ReturnType<typeof listRecentConversations>>;
+    let conversations: ConversationSummary[];
     try {
-      conversations = await listRecentConversations(token, account.ig_user_id, 50);
+      conversations = await recentDirect(cache, token, account.ig_user_id, accountId);
     } catch (err) {
       report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
       continue;
@@ -908,8 +957,9 @@ export async function watchFollowGates(deadline: number): Promise<number> {
     if (!count && !stories?.length) break;
     await new Promise((r) => setTimeout(r, FAST_GATE_INTERVAL));
     try {
-      if (stories?.length) await runStoryReplies(report, tokens, stories);
-      if (count) await runFollowGates(report, tokens);
+      const cache: DirectCache = new Map();
+      if (stories?.length) await runStoryReplies(report, tokens, stories, cache);
+      if (count) await runFollowGates(report, tokens, undefined, undefined, cache);
     } catch (err) {
       console.error("[direct rapido]", errorMessage(err));
     }
@@ -923,7 +973,12 @@ export async function watchFollowGates(deadline: number): Promise<number> {
  * não tem palavra) recebe o link no direct. A resposta chega como mensagem na conversa, então a janela de 24 h
  * está aberta. Um link por pessoa por fluxo.
  */
-async function runStoryReplies(report: EngineReport, tokens: Map<string, string>, automations: AutomationRow[]) {
+async function runStoryReplies(
+  report: EngineReport,
+  tokens: Map<string, string>,
+  automations: AutomationRow[],
+  cache: DirectCache = new Map(),
+) {
   const byAccount = new Map<string, AutomationRow[]>();
   for (const a of automations) {
     if (!a.accounts || a.accounts.status === "expired") continue;
@@ -937,9 +992,9 @@ async function runStoryReplies(report: EngineReport, tokens: Map<string, string>
     report.automations += flows.length;
 
     // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
-    let conversations: Awaited<ReturnType<typeof listRecentConversations>>;
+    let conversations: ConversationSummary[];
     try {
-      conversations = await listRecentConversations(token, account.ig_user_id, 50);
+      conversations = await recentDirect(cache, token, account.ig_user_id, accountId);
     } catch (err) {
       report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
       continue;

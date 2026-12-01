@@ -405,6 +405,40 @@ export async function listRecentConversations(token: string, igUserId: string, l
   });
 }
 
+/** Conversas mais recentes do direct, só com o id e a data da última mensagem (chamada leve). */
+export async function listConversationHeads(token: string, igUserId: string, limit = 20): Promise<{ id: string; updatedAt: number }[]> {
+  const json = await graphGet(`${igUserId}/conversations`, token, {
+    platform: "instagram",
+    fields: "id,updated_time",
+    limit: String(limit),
+  });
+  return (Array.isArray(json.data) ? (json.data as Json[]) : []).map((c) => ({
+    id: String(c.id),
+    updatedAt: new Date(str(c.updated_time) ?? 0).getTime() || 0,
+  }));
+}
+
+/** Últimas mensagens de uma conversa (da mais nova para a mais velha). */
+export async function getConversationMessages(token: string, conversationId: string): Promise<ConversationSummary> {
+  const json = await graphGet(conversationId, token, {
+    fields: "id,updated_time,messages.limit(5){id,created_time,from,message,story}",
+  });
+  const messages = ((json.messages as Json | undefined)?.data ?? []) as Json[];
+  return {
+    id: conversationId,
+    updatedTime: str(json.updated_time),
+    participantIds: [],
+    messages: messages.map((m) => ({
+      id: String(m.id),
+      createdTime: str(m.created_time) ?? "",
+      fromId: (m.from as Json | undefined)?.id != null ? String((m.from as Json).id) : null,
+      fromUsername: str((m.from as Json | undefined)?.username),
+      text: str(m.message),
+      storyReply: Boolean((m.story as Json | undefined)?.reply_to),
+    })),
+  };
+}
+
 /** Resposta pública embaixo do comentário. */
 export async function replyToComment(token: string, commentId: string, message: string) {
   const json = await graphPost(`${commentId}/replies`, token, { message });
