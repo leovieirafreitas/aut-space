@@ -380,10 +380,16 @@ export type ConversationSummary = {
 };
 
 /** Conversas mais recentes do direct da conta, com os participantes e as últimas mensagens. */
-export async function listRecentConversations(token: string, igUserId: string, limit = 50): Promise<ConversationSummary[]> {
+export async function listRecentConversations(
+  token: string,
+  igUserId: string,
+  limit = 25,
+  messagesPerConversation = 4,
+): Promise<ConversationSummary[]> {
+  // Uma chamada só. Ler cada conversa separadamente (GET /{conversa}) estoura o limite de pedidos da Meta em minutos.
   const json = await graphGet(`${igUserId}/conversations`, token, {
     platform: "instagram",
-    fields: "id,updated_time,participants,messages.limit(5){id,created_time,from,message,story}",
+    fields: `id,updated_time,messages.limit(${messagesPerConversation}){id,created_time,from,message,story}`,
     limit: String(limit),
   });
   return (Array.isArray(json.data) ? (json.data as Json[]) : []).map((c) => {

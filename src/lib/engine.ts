@@ -2,10 +2,9 @@ import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
 import {
-  getConversationMessages,
   getFollowStatus,
   listComments,
-  listConversationHeads,
+  listRecentConversations,
   replyToComment,
   sendMessage,
   sendPrivateReply,
@@ -53,6 +52,8 @@ const NUDGE_GRACE_MS = 8_000;
 /** Portões com movimento recente são conferidos a cada 2 s (fora isso, a cada 10 s). */
 const FAST_GATE_WINDOW = 30 * 60 * 1000;
 const FAST_GATE_INTERVAL = 2_000;
+/** Sem ninguém no portão, o story ganha só mais uma conferência por rodada (aos ~5 s). */
+const STORY_RECHECK_INTERVAL = 4_500;
 
 const GATE_TEMPLATES = new Set(["follow_gate", "gift_followers"]);
 /** Botão de resposta rápida do portão. Tocar nele vira uma mensagem da pessoa na conversa. */
@@ -67,34 +68,18 @@ const isGateTap = (text: string | null) => text != null && normalize(text).inclu
 /** Depois do último "Já segui", confere se a pessoa seguiu por até 15 min (só leitura, nenhuma mensagem). */
 const GATE_CHECK_AFTER_TAP_MS = 15 * 60 * 1000;
 
-/** Conversas com novidade, lidas uma vez por conta em cada rodada e divididas entre story, portão e mensagem seguinte. */
+/** Conversas recentes do direct, lidas uma vez por conta em cada rodada e divididas entre story, portão e mensagem seguinte. */
 type DirectCache = Map<string, Promise<ConversationSummary[]>>;
 
-/** Até quando já olhamos o direct de cada conta (fica na memória do servidor entre as rodadas). */
-const directSeenAt = new Map<string, number>();
-/** Sem memória (servidor recém-ligado), olha as conversas mexidas nos últimos 2 minutos. */
-const DIRECT_FALLBACK_WINDOW = 2 * 60 * 1000;
-/** Folga para não perder mensagem que chegou no instante da leitura anterior. */
-const DIRECT_OVERLAP = 20 * 1000;
-
 /**
- * Lê o direct em duas etapas, porque listar conversas já com as mensagens leva mais de 10 s na Meta:
- * 1) lista só id e data das 20 conversas mais recentes (rápido);
- * 2) busca as mensagens apenas das que mudaram desde a última leitura.
+ * Lê o direct da conta: as 25 conversas mais recentes, com as últimas mensagens, em UMA chamada.
  * Quem responde um story ou toca em "Já segui" sobe para o topo da lista, então aparece aqui.
+ * Não ler conversa por conversa: a Meta bloqueia o aplicativo por excesso de pedidos (erro #4).
  */
 function recentDirect(cache: DirectCache, token: string, igUserId: string, accountId: string): Promise<ConversationSummary[]> {
   let pending = cache.get(accountId);
   if (!pending) {
-    pending = (async () => {
-      const heads = await listConversationHeads(token, igUserId, 20);
-      const since = (directSeenAt.get(accountId) ?? Date.now() - DIRECT_FALLBACK_WINDOW) - DIRECT_OVERLAP;
-      const changed = heads.filter((h) => h.updatedAt > since).slice(0, 20);
-      const conversations = await Promise.all(changed.map((h) => getConversationMessages(token, h.id)));
-      const newest = Math.max(0, ...heads.map((h) => h.updatedAt));
-      if (newest > 0) directSeenAt.set(accountId, Math.max(directSeenAt.get(accountId) ?? 0, newest));
-      return conversations;
-    })();
+    pending = listRecentConversations(token, igUserId, 25, 4);
     cache.set(accountId, pending);
   }
   return pending;
@@ -955,7 +940,11 @@ export async function watchFollowGates(deadline: number): Promise<number> {
       .in("status", ["waiting_reply", "waiting_follow"])
       .or(`created_at.gt.${since},last_user_message_at.gt.${since}`);
     if (!count && !stories?.length) break;
-    await new Promise((r) => setTimeout(r, FAST_GATE_INTERVAL));
+    // Com alguém no portão, confere a cada 2 s. Só por causa de story, uma conferência a mais no meio da
+    // rodada basta (cada leitura do direct é uma chamada à Meta, e ela limita os pedidos por hora).
+    const wait = count ? FAST_GATE_INTERVAL : STORY_RECHECK_INTERVAL;
+    if (Date.now() + wait >= deadline) break;
+    await new Promise((r) => setTimeout(r, wait));
     try {
       const cache: DirectCache = new Map();
       if (stories?.length) await runStoryReplies(report, tokens, stories, cache);
