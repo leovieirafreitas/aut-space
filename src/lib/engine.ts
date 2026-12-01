@@ -128,6 +128,16 @@ export type EngineReport = {
 
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** Enquanto a Meta estiver recusando por excesso de pedidos, o direct espera até este instante. */
+let metaPausedUntil = 0;
+const META_PAUSE_MS = 3 * 60 * 1000;
+/** Erro de limite de pedidos da Meta (#4, #17, #32, #613)? Se for, pausa o direct por 3 minutos. */
+function noteRateLimit(err: unknown): boolean {
+  const limited = /\(#(4|17|32|613)\)|request limit|rate limit/i.test(errorMessage(err));
+  if (limited) metaPausedUntil = Date.now() + META_PAUSE_MS;
+  return limited;
+}
+
 /** Roda todos os gatilhos ativos, ou só um (botão "Verificar agora"). */
 export async function runAutomations(options: { automationId?: string; accountId?: string } = {}): Promise<EngineReport> {
   const report: EngineReport = {
@@ -522,6 +532,7 @@ type GateRow = {
   last_user_message_at: string | null;
   nudged_message_id: string | null;
   checks: number;
+  last_checked_at?: string | null;
   created_at: string;
   automations: FollowupConfig & { dm_text: string; nudge_text: string | null; link_url: string | null; active: boolean } | null;
   accounts: { ig_user_id: string; access_token_enc: string; status: string } | null;
@@ -551,7 +562,7 @@ async function runFollowGates(
   let query = db()
     .from("follow_gates")
     .select(
-      "id, automation_id, account_id, comment_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, created_at, automations(dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
+      "id, automation_id, account_id, comment_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, last_checked_at, created_at, automations(dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
     )
     .in("status", ["waiting_reply", "waiting_follow"]);
   if (automationId) query = query.eq("automation_id", automationId);
@@ -597,6 +608,12 @@ async function runFollowGates(
       const lastTapAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
       const stillChecking = Boolean(gate.last_user_message_id) && now - lastTapAt <= GATE_CHECK_AFTER_TAP_MS;
       if (!hasNewTap && !stillChecking) continue;
+      // Cada conferência de "segue?" é um pedido à Meta, e ela limita os pedidos por hora: no 1º minuto depois
+      // do toque confere a cada 4 s; depois, a cada 30 s.
+      const sinceCheck = gate.last_checked_at ? now - new Date(gate.last_checked_at).getTime() : Infinity;
+      if (!hasNewTap && sinceCheck < (now - lastTapAt <= 60_000 ? 4_000 : 30_000)) continue;
+      // A Meta pediu para esperar: nenhuma conferência nem envio até o prazo.
+      if (Date.now() < metaPausedUntil) continue;
 
       // Trava a pessoa enquanto cuida dela: duas rodadas ao mesmo tempo nunca mandam a mesma mensagem.
       const fresh = await claimGate(gate.id);
@@ -679,6 +696,7 @@ async function runFollowGates(
         }
         await db().from("follow_gates").update(update).eq("id", gate.id);
       } catch (err) {
+        noteRateLimit(err);
         await db().from("follow_gates").update({ last_error: errorMessage(err), locked_until: null }).eq("id", gate.id);
         report.errors.push({ automationId: gate.automation_id, error: `Portão @${gate.commenter_username}: ${errorMessage(err)}` });
       }
@@ -991,6 +1009,8 @@ async function runStoryReplies(
     for (const conversation of conversations) {
       for (const message of conversation.messages) {
         if (!message.storyReply || !message.fromId || message.fromId === account.ig_user_id) continue;
+        // A Meta pediu para esperar: não reserva nem tenta enviar agora; a resposta fica para a próxima rodada.
+        if (Date.now() < metaPausedUntil) continue;
         const sentAt = new Date(message.createdTime).getTime();
         if (!sentAt || Date.now() - sentAt > MESSAGING_WINDOW) continue;
 
@@ -1058,9 +1078,15 @@ async function runStoryReplies(
             await contact(true);
             report.sent++;
           } catch (err) {
-            await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
-            await contact(false);
-            report.failed++;
+            if (noteRateLimit(err)) {
+              // Limite de pedidos da Meta: solta a reserva para tentar de novo quando liberar, em vez de dar como falha.
+              await db().from("automation_runs").delete().eq("id", runId);
+              report.errors.push({ automationId: flow.id, error: `Story @${message.fromUsername}: a Meta pediu para esperar; será reenviado.` });
+            } else {
+              await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
+              await contact(false);
+              report.failed++;
+            }
           }
           break;
         }
