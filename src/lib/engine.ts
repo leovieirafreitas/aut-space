@@ -147,6 +147,10 @@ const errorMessage = (err: unknown) => (err instanceof Error ? err.message : Str
 
 /** Enquanto a Meta estiver recusando por excesso de pedidos, o direct espera até este instante. */
 let metaPausedUntil = 0;
+/** A Meta recusou porque o comentário já recebeu resposta privada: a mensagem já foi entregue antes. */
+const alreadyReplied = (err: unknown) =>
+  /já tem uma resposta|already (been )?replied|already has a (private )?reply/i.test(errorMessage(err));
+
 /** Nível da pausa (cada novo bloqueio seguido dobra o tempo: 5, 10, 20, 40, 60 min). */
 let metaPauseLevel = 0;
 let pauseSaved: PromiseLike<unknown> | null = null;
@@ -597,6 +601,12 @@ async function processComment(input: {
       await db().from("automation_runs").delete().eq("id", runId);
       return "deferred";
     }
+    if (alreadyReplied(err)) {
+      // Já tinha saído numa tentativa anterior (interrompida antes de registrar): conta como enviado.
+      await finish({ dm_status: "sent", dm_error: null, reply_status: "skipped" });
+      await recordContact(automation, comment, true);
+      return "duplicate";
+    }
     await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
   }
 
@@ -707,9 +717,12 @@ async function processGateComment(input: {
       await release();
       return "deferred";
     }
-    await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
-    await recordContact(automation, comment, false);
-    return "failed";
+    if (!alreadyReplied(err)) {
+      await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
+      await recordContact(automation, comment, false);
+      return "failed";
+    }
+    // Já tinha saído numa tentativa anterior: segue como entregue e abre o portão normalmente.
   }
 
   const now = new Date().toISOString();
