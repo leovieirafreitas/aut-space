@@ -39,7 +39,43 @@ export class InstagramApiError extends Error {
 
 type Json = Record<string, unknown>;
 
+/**
+ * Medidor de uso que a Meta manda em cada resposta (cabeçalhos x-app-usage e x-business-use-case-usage):
+ * quanto do limite de pedidos já foi gasto (0 a 100%) e, se bloqueou, em quantos minutos libera.
+ * O motor lê este valor para desacelerar antes de ser bloqueado.
+ */
+export type MetaUsage = { pct: number; regainMinutes: number; at: number };
+let metaUsage: MetaUsage = { pct: 0, regainMinutes: 0, at: 0 };
+export const getMetaUsage = (): MetaUsage => metaUsage;
+
+function trackUsage(res: Response) {
+  let pct = 0;
+  let regain = 0;
+  try {
+    const app = res.headers.get("x-app-usage");
+    if (app) {
+      const u = JSON.parse(app) as Record<string, number>;
+      pct = Math.max(pct, u.call_count ?? 0, u.total_cputime ?? 0, u.total_time ?? 0);
+    }
+    const buc = res.headers.get("x-business-use-case-usage");
+    if (buc) {
+      for (const list of Object.values(JSON.parse(buc) as Record<string, Record<string, number>[]>)) {
+        for (const u of list) {
+          pct = Math.max(pct, u.call_count ?? 0, u.total_cputime ?? 0, u.total_time ?? 0);
+          regain = Math.max(regain, u.estimated_time_to_regain_access ?? 0);
+        }
+      }
+    }
+  } catch {
+    return;
+  }
+  if (res.headers.has("x-app-usage") || res.headers.has("x-business-use-case-usage")) {
+    metaUsage = { pct, regainMinutes: regain, at: Date.now() };
+  }
+}
+
 async function readJson(res: Response, step: string): Promise<Json> {
+  trackUsage(res);
   const text = await res.text();
   let json: Json | null = null;
   try {

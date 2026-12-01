@@ -2,6 +2,7 @@ import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
 import {
+  getMetaUsage,
   getFollowStatus,
   listComments,
   listRecentConversations,
@@ -102,6 +103,7 @@ type AutomationRow = {
   nudge_text: string | null;
   starts_at: string;
   last_polled_at: string | null;
+  created_at?: string;
   accounts: { id: string; ig_user_id: string; username: string; access_token_enc: string; status: string } | null;
 };
 
@@ -121,6 +123,10 @@ export type EngineReport = {
   gateNudged: number;
   /** Mensagens seguintes enviadas. */
   followups: number;
+  /** Fluxos que não foram lidos nesta rodada para poupar pedidos à Meta. */
+  skippedPace?: number;
+  /** Medidor da Meta no fim da rodada (% do limite usado). */
+  metaUsagePct?: number;
   /** Quanto tempo (ms) cada etapa levou, para diagnóstico. */
   timings?: Record<string, number>;
   errors: { automationId: string; error: string }[];
@@ -131,11 +137,47 @@ const errorMessage = (err: unknown) => (err instanceof Error ? err.message : Str
 /** Enquanto a Meta estiver recusando por excesso de pedidos, o direct espera até este instante. */
 let metaPausedUntil = 0;
 const META_PAUSE_MS = 3 * 60 * 1000;
-/** Erro de limite de pedidos da Meta (#4, #17, #32, #613)? Se for, pausa o direct por 3 minutos. */
+/** Erro de limite de pedidos da Meta (#4, #17, #32, #613)? Se for, pausa tudo que fala com a Meta. */
 function noteRateLimit(err: unknown): boolean {
   const limited = /\(#(4|17|32|613)\)|request limit|rate limit/i.test(errorMessage(err));
-  if (limited) metaPausedUntil = Date.now() + META_PAUSE_MS;
+  if (limited) {
+    const regain = getMetaUsage().regainMinutes;
+    metaPausedUntil = Date.now() + Math.max(META_PAUSE_MS, regain * 60_000);
+  }
   return limited;
+}
+
+/**
+ * Ritmo conforme o medidor da Meta: quanto do limite de pedidos já foi usado.
+ *  - até 50%: normal;
+ *  - 50 a 75%: devagar (intervalos 3x maiores, sem conferência extra do direct);
+ *  - acima de 75%: só o essencial (só fluxos com movimento, a cada 2 min);
+ *  - bloqueado: nada até liberar.
+ */
+function metaPace(): "normal" | "devagar" | "essencial" | "parado" {
+  if (Date.now() < metaPausedUntil) return "parado";
+  const usage = getMetaUsage();
+  if (Date.now() - usage.at > 15 * 60_000) return "normal";
+  if (usage.regainMinutes > 0) {
+    metaPausedUntil = Date.now() + usage.regainMinutes * 60_000;
+    return "parado";
+  }
+  if (usage.pct >= 75) return "essencial";
+  if (usage.pct >= 50) return "devagar";
+  return "normal";
+}
+
+/** Post com movimento (comentário recente) ou fluxo novo: lido a cada 20 s. O resto, a cada 3 min. */
+const ACTIVE_POLL_MS = 20_000;
+const IDLE_POLL_MS = 3 * 60_000;
+function pollIntervalFor(automation: AutomationRow, activeIds: Set<string>): number | null {
+  const pace = metaPace();
+  if (pace === "parado") return null;
+  const fresh = automation.created_at ? Date.now() - new Date(automation.created_at).getTime() < 24 * 3600_000 : false;
+  const active = activeIds.has(automation.id) || fresh;
+  if (pace === "essencial") return active ? 2 * 60_000 : null;
+  const base = active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+  return pace === "devagar" ? base * 3 : base;
 }
 
 /** Roda todos os gatilhos ativos, ou só um (botão "Verificar agora"). */
@@ -158,7 +200,7 @@ export async function runAutomations(options: { automationId?: string; accountId
   let query = db()
     .from("automations")
     .select(
-      "id, account_id, media_id, template, keywords, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text, starts_at, last_polled_at, accounts(id, ig_user_id, username, access_token_enc, status)",
+      "id, account_id, media_id, template, keywords, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text, starts_at, last_polled_at, created_at, accounts(id, ig_user_id, username, access_token_enc, status)",
     )
     .eq("active", true);
   if (options.automationId) query = query.eq("id", options.automationId);
@@ -173,6 +215,7 @@ export async function runAutomations(options: { automationId?: string; accountId
 
   // 1º o direct, que é onde a pessoa está esperando: resposta a story, "Já segui" e mensagem seguinte.
   const direct = async () => {
+    if (metaPace() === "parado") return;
     // As três etapas olham as mesmas conversas: uma leitura só por conta, por rodada.
     const cache: DirectCache = new Map();
     try {
@@ -211,6 +254,15 @@ export async function runAutomations(options: { automationId?: string; accountId
     if (automation.template === STORY_TEMPLATE) return;
     report.automations++;
 
+    // Respeita o medidor da Meta: cada leitura de comentários é um pedido. Post parado é lido com menos frequência.
+    // "Verificar agora" de um fluxo específico ignora o ritmo (mas nunca o bloqueio da Meta).
+    const interval = options.automationId ? (metaPace() === "parado" ? null : 0) : pollIntervalFor(automation, activeIds);
+    const lastPolled = automation.last_polled_at ? new Date(automation.last_polled_at).getTime() : 0;
+    if (interval === null || Date.now() - lastPolled < interval) {
+      report.skippedPace = (report.skippedPace ?? 0) + 1;
+      return;
+    }
+
     if (!(await clock("trava", () => acquireLock(automation.id)))) {
       report.skippedLocked++;
       return;
@@ -239,6 +291,10 @@ export async function runAutomations(options: { automationId?: string; accountId
         }
         const outcome = await processComment({ token, automation, igUserId: account.ig_user_id, comment, keyword });
         if (outcome === "already") continue;
+        if (outcome === "deferred") {
+          budgetExhausted = true; // não avança a leitura: tenta de novo quando a Meta liberar
+          break;
+        }
         report.matched++;
         if (outcome === "sent" || outcome === "gated") {
           if (outcome === "sent") report.sent++;
@@ -258,11 +314,21 @@ export async function runAutomations(options: { automationId?: string; accountId
         })
         .eq("id", automation.id);
     } catch (err) {
+      noteRateLimit(err);
       const message = errorMessage(err);
       report.errors.push({ automationId: automation.id, error: message });
       await db().from("automations").update({ last_error: message, locked_until: null }).eq("id", automation.id);
     }
   };
+
+  // Fluxos com movimento nas últimas 2 horas (alguém comentou a palavra): esses são lidos com mais frequência.
+  const { data: recentRuns } = await db()
+    .from("automation_runs")
+    .select("automation_id")
+    .gte("created_at", new Date(Date.now() - 2 * 3600_000).toISOString())
+    .limit(1000)
+    .returns<{ automation_id: string }[]>();
+  const activeIds = new Set((recentRuns ?? []).map((r) => r.automation_id));
 
   const queue = [...(data ?? [])];
   const worker = async () => {
@@ -271,6 +337,8 @@ export async function runAutomations(options: { automationId?: string; accountId
   const flowsStart = Date.now();
   await Promise.all(Array.from({ length: Math.min(FLOW_CONCURRENCY, queue.length) }, worker));
   timings.comentarios_total = Date.now() - flowsStart;
+
+  report.metaUsagePct = getMetaUsage().pct;
 
   // Quem comentou agora e caiu no portão (ou ganhou mensagem seguinte) já pode ter respondido: confere de novo.
   if (report.gated > 0 || report.sent > 0) await direct();
@@ -314,7 +382,7 @@ async function fetchNewComments(token: string, automation: AutomationRow): Promi
   return result;
 }
 
-type Outcome = "already" | "sent" | "gated" | "failed" | "duplicate" | "old";
+type Outcome = "already" | "sent" | "gated" | "failed" | "duplicate" | "old" | "deferred";
 
 async function processComment(input: {
   token: string;
@@ -356,7 +424,14 @@ async function processComment(input: {
   }
 
   if (isGate(automation.template)) {
-    return processGateComment({ token, automation, igUserId, comment, finish });
+    return processGateComment({
+      token,
+      automation,
+      igUserId,
+      comment,
+      finish,
+      release: () => db().from("automation_runs").delete().eq("id", runId),
+    });
   }
 
   // 3. Um direct por pessoa por gatilho.
@@ -383,6 +458,11 @@ async function processComment(input: {
     await finish({ dm_status: "sent", dm_message_id: dm.messageId, dm_error: null });
     await queueFollowup(automation, comment);
   } catch (err) {
+    if (noteRateLimit(err)) {
+      // Limite da Meta: solta a reserva; o comentário é atendido quando liberar (a leitura tem 15 min de folga).
+      await db().from("automation_runs").delete().eq("id", runId);
+      return "deferred";
+    }
     await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
   }
 
@@ -417,6 +497,8 @@ async function recordContact(automation: AutomationRow, comment: InstagramCommen
 }
 
 type Finish = (fields: Record<string, unknown>) => PromiseLike<unknown>;
+/** Solta a reserva do comentário (para ser atendido de novo depois). */
+type Release = () => PromiseLike<unknown>;
 
 /** Comentário num gatilho com portão: segue → link; não segue → pedido para seguir e abre o portão. */
 async function processGateComment(input: {
@@ -425,8 +507,9 @@ async function processGateComment(input: {
   igUserId: string;
   comment: InstagramComment;
   finish: Finish;
+  release: Release;
 }): Promise<Outcome> {
-  const { token, automation, igUserId, comment, finish } = input;
+  const { token, automation, igUserId, comment, finish, release } = input;
   if (!comment.fromId) {
     await finish({ dm_status: "failed", dm_error: "Comentário sem o ID de quem comentou.", reply_status: "skipped" });
     return "failed";
@@ -453,6 +536,10 @@ async function processGateComment(input: {
     // Quem nunca mandou mensagem para a conta ainda não deu consentimento: a Meta não deixa ler o perfil
     // (erro #230). Nesse caso vai o pedido com o botão "Já segui"; quando a pessoa toca, abre a conversa
     // e o portão consegue conferir se ela segue.
+    if (noteRateLimit(err)) {
+      await release();
+      return "deferred";
+    }
     if (!/\(#230\)|consent/i.test(errorMessage(err))) {
       await finish({ dm_status: "failed", dm_error: `Conferir se segue: ${errorMessage(err)}`, reply_status: "skipped" });
       return "failed";
@@ -482,6 +569,10 @@ async function processGateComment(input: {
       }
     }
   } catch (err) {
+    if (noteRateLimit(err)) {
+      await release();
+      return "deferred";
+    }
     await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
     await recordContact(automation, comment, false);
     return "failed";
@@ -958,6 +1049,8 @@ export async function watchFollowGates(deadline: number): Promise<number> {
       .in("status", ["waiting_reply", "waiting_follow"])
       .or(`created_at.gt.${since},last_user_message_at.gt.${since}`);
     if (!count && !stories?.length) break;
+    // Medidor da Meta alto: sem conferências extras (a rodada normal continua atendendo).
+    if (metaPace() !== "normal") break;
     // Com alguém no portão, confere a cada 2 s. Só por causa de story, uma conferência a mais no meio da
     // rodada basta (cada leitura do direct é uma chamada à Meta, e ela limita os pedidos por hora).
     const wait = count ? FAST_GATE_INTERVAL : STORY_RECHECK_INTERVAL;
