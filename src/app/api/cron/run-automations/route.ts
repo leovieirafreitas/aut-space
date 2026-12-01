@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
-import { runAutomations, watchFollowGates } from "@/lib/engine";
+import { runAutomations } from "@/lib/engine";
 import { runPublisher } from "@/lib/publisher";
 
 export const maxDuration = 60;
@@ -37,13 +37,13 @@ export async function GET(request: NextRequest) {
       publisher = { error: "falha na agenda" };
     }
     const publisherMs = Date.now() - publisherStart;
-    // O direct (story, "Já segui") é conferido a cada 2 s durante toda a rodada, em paralelo com a leitura dos comentários.
-    const [report, fastGateRounds] = await Promise.all([runAutomations(), watchFollowGates(startedAt + 9_500)]);
+    // O motor decide o que ler nesta rodada: a Meta limita os pedidos por hora do aplicativo.
+    const report = await runAutomations();
     if (report.errors.length > 0 || report.failed > 0) {
       console.error("[gatilhos] execução com problemas:", { failed: report.failed, errors: report.errors });
     }
-    console.log(`[gatilhos] rodada em ${((Date.now() - startedAt) / 1000).toFixed(1)}s: ${report.automations} fluxos, ${report.sent} directs`);
-    return NextResponse.json({ ...report, publisher, fastGateRounds, publisherMs, totalMs: Date.now() - startedAt });
+    console.log(`[gatilhos] rodada em ${((Date.now() - startedAt) / 1000).toFixed(1)}s: ${report.automations} fluxos, ${report.sent} directs, medidor da Meta em ${report.metaUsagePct ?? 0}%`);
+    return NextResponse.json({ ...report, publisher, publisherMs, totalMs: Date.now() - startedAt });
   } catch (err) {
     console.error("[gatilhos] erro:", err instanceof Error ? err.message : err);
     return NextResponse.json({ error: "falha ao rodar os gatilhos" }, { status: 500 });

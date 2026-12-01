@@ -5,6 +5,7 @@ import {
   getMetaUsage,
   getFollowStatus,
   listComments,
+  listRecentCommentsByMedia,
   listRecentConversations,
   replyToComment,
   sendMessage,
@@ -18,9 +19,13 @@ import {
 import { findKeyword, normalize, renderTemplate } from "./matching";
 
 /*
-  Motor dos gatilhos (Fase 1). Roda a cada 10 segundos (pg_cron → /api/cron/run-automations):
-  1. pega os gatilhos ativos e trava cada um para não rodar em dobro;
-  2. lê os comentários novos do post (do mais novo para o mais velho, até onde já tinha lido);
+  Motor dos gatilhos (Fase 1). É chamado a cada 10 segundos (pg_cron → /api/cron/run-automations), mas só fala
+  com a Meta dentro de um orçamento: ela limita os pedidos por hora do aplicativo, e estourar bloqueia tudo.
+  - direct: lido a cada 30 s (60 s ou 2 min quando o medidor da Meta sobe);
+  - comentários: UMA chamada por minuto traz os comentários novos de todos os posts recentes da conta.
+  Em cada leitura:
+  1. pega os gatilhos ativos e trava os que têm comentário novo, para não rodar em dobro;
+  2. separa os comentários novos de cada post (do mais novo para o mais velho, até onde já tinha lido);
   3. para cada comentário que bate com uma palavra-chave: "reserva" o comentário no banco
      (comment_id é único, então nunca processa duas vezes), manda o direct e a resposta pública;
   4. registra o contato.
@@ -28,7 +33,7 @@ import { findKeyword, normalize, renderTemplate } from "./matching";
   Portão de seguidor (modelos follow_gate e gift_followers):
   - no comentário, confere se a pessoa segue a conta: segue → manda o link; não segue → manda o pedido
     para seguir e responder no direct, e abre um "portão" para ela;
-  - a cada minuto, olha as conversas do direct: quem respondeu abre 24h de conversa (regra da Meta).
+  - a cada leitura do direct, olha as conversas: quem respondeu abre 24h de conversa (regra da Meta).
     Nessa janela, confere se já segue e manda o link assim que seguir. A cada resposta sem seguir, um lembrete.
 */
 
@@ -50,11 +55,17 @@ const MESSAGING_WINDOW = DAY - 5 * 60 * 1000;
 const GATE_TTL = 7 * DAY;
 /** Depois do "Já segui", reconfere em silêncio por este tempo antes de mandar o lembrete. */
 const NUDGE_GRACE_MS = 8_000;
-/** Portões com movimento recente são conferidos a cada 2 s (fora isso, a cada 10 s). */
-const FAST_GATE_WINDOW = 30 * 60 * 1000;
-const FAST_GATE_INTERVAL = 2_000;
-/** Sem ninguém no portão, o story ganha só mais uma conferência por rodada (aos ~5 s). */
-const STORY_RECHECK_INTERVAL = 4_500;
+/** O cron chama o motor a cada 10 s. */
+const ROUND_MS = 10_000;
+/** De quantas em quantas rodadas o direct é lido (30 s, 60 s, 2 min), conforme o medidor da Meta. */
+const DIRECT_EVERY_ROUNDS = { normal: 3, devagar: 6, essencial: 12 } as const;
+/** De quanto em quanto tempo os comentários da conta são lidos (uma chamada para todos os posts recentes). */
+const COMMENTS_EVERY_MS = { normal: 60_000, devagar: 2 * 60_000, essencial: 5 * 60_000 } as const;
+/** Post antigo, que não vem na lista dos recentes (ou quando a lista falha): lido sozinho, com esta frequência. */
+const OLD_POST_EVERY_MS = { normal: 30 * 60_000, devagar: 60 * 60_000, essencial: 2 * 60 * 60_000 } as const;
+/** Depois do "Já segui": confere se seguiu a cada leitura do direct por 2 min; depois, a cada 2 min. */
+const GATE_QUICK_CHECK_MS = 2 * 60_000;
+const GATE_SLOW_CHECK_INTERVAL = 2 * 60_000;
 
 const GATE_TEMPLATES = new Set(["follow_gate", "gift_followers"]);
 /** Botão de resposta rápida do portão. Tocar nele vira uma mensagem da pessoa na conversa. */
@@ -181,9 +192,9 @@ async function clearMetaPauseLevel() {
 
 /**
  * Ritmo conforme o medidor da Meta: quanto do limite de pedidos já foi usado.
- *  - até 50%: normal;
- *  - 50 a 75%: devagar (intervalos 3x maiores, sem conferência extra do direct);
- *  - acima de 75%: só o essencial (só fluxos com movimento, a cada 2 min);
+ *  - até 50%: normal (direct a cada 30 s, comentários a cada 1 min);
+ *  - 50 a 75%: devagar (direct a cada 1 min, comentários a cada 2 min);
+ *  - acima de 75%: só o essencial (direct a cada 2 min, comentários a cada 5 min);
  *  - bloqueado: nada até liberar.
  */
 function metaPace(): "normal" | "devagar" | "essencial" | "parado" {
@@ -197,19 +208,6 @@ function metaPace(): "normal" | "devagar" | "essencial" | "parado" {
   if (usage.pct >= 75) return "essencial";
   if (usage.pct >= 50) return "devagar";
   return "normal";
-}
-
-/** Post com movimento (comentário recente) ou fluxo novo: lido a cada 30 s. O resto, a cada 10 min. */
-const ACTIVE_POLL_MS = 30_000;
-const IDLE_POLL_MS = 10 * 60_000;
-function pollIntervalFor(automation: AutomationRow, activeIds: Set<string>): number | null {
-  const pace = metaPace();
-  if (pace === "parado") return null;
-  const fresh = automation.created_at ? Date.now() - new Date(automation.created_at).getTime() < 24 * 3600_000 : false;
-  const active = activeIds.has(automation.id) || fresh;
-  if (pace === "essencial") return active ? 2 * 60_000 : null;
-  const base = active ? ACTIVE_POLL_MS : IDLE_POLL_MS;
-  return pace === "devagar" ? base * 3 : base;
 }
 
 /** Roda todos os gatilhos ativos, ou só um (botão "Verificar agora"). */
@@ -230,7 +228,10 @@ export async function runAutomations(options: { automationId?: string; accountId
   };
 
   await loadMetaPause();
-  if (metaPace() === "parado") return report;
+  const startPace = metaPace();
+  if (startPace === "parado") return report;
+  /** "Verificar agora" de um fluxo: ignora o ritmo (mas nunca o bloqueio da Meta). */
+  const manual = Boolean(options.automationId);
 
   let query = db()
     .from("automations")
@@ -279,24 +280,18 @@ export async function runAutomations(options: { automationId?: string; accountId
       timings[label] = (timings[label] ?? 0) + (Date.now() - start);
     }
   };
-  await clock("direct", direct);
+  // Cada leitura do direct é um pedido à Meta: só uma rodada em cada 3 (ou 6, ou 12) lê.
+  const directDue = manual || Math.floor(Date.now() / ROUND_MS) % DIRECT_EVERY_ROUNDS[startPace] === 0;
+  if (directDue) await clock("direct", direct);
 
-  // 2º os comentários: vários fluxos ao mesmo tempo (um por um, 36 fluxos levavam quase 1 minuto).
-  const processFlow = async (automation: AutomationRow) => {
+  const skipped = (count = 1) => {
+    report.skippedPace = (report.skippedPace ?? 0) + count;
+  };
+
+  // 2º os comentários. `preloaded` são os comentários que já vieram na leitura da conta; sem ele, lê o post.
+  const processFlow = async (automation: AutomationRow, preloaded?: { comments: InstagramComment[]; readAt: Date }) => {
     const account = automation.accounts;
     if (!account || account.status === "expired") return;
-    // Fluxos de story não leem comentários: são atendidos pelo direct, acima.
-    if (automation.template === STORY_TEMPLATE) return;
-    report.automations++;
-
-    // Respeita o medidor da Meta: cada leitura de comentários é um pedido. Post parado é lido com menos frequência.
-    // "Verificar agora" de um fluxo específico ignora o ritmo (mas nunca o bloqueio da Meta).
-    const interval = options.automationId ? (metaPace() === "parado" ? null : 0) : pollIntervalFor(automation, activeIds);
-    const lastPolled = automation.last_polled_at ? new Date(automation.last_polled_at).getTime() : 0;
-    if (interval === null || Date.now() - lastPolled < interval) {
-      report.skippedPace = (report.skippedPace ?? 0) + 1;
-      return;
-    }
 
     if (!(await clock("trava", () => acquireLock(automation.id)))) {
       report.skippedLocked++;
@@ -308,8 +303,8 @@ export async function runAutomations(options: { automationId?: string; accountId
       const token = tokens.get(account.id)!;
       if (!dmBudget.has(account.id)) dmBudget.set(account.id, privateReplyBudget(account.id));
 
-      const pollStartedAt = new Date();
-      const comments = await clock("meta_comentarios", () => fetchNewComments(token, automation));
+      const pollStartedAt = preloaded?.readAt ?? new Date();
+      const comments = preloaded?.comments ?? (await clock("meta_comentarios", () => fetchNewComments(token, automation)));
       const candidates = comments
         .filter((c) => c.fromId !== account.ig_user_id && c.username !== account.username)
         .map((c) => ({ comment: c, keyword: findKeyword(c.text, automation.keywords) }))
@@ -356,29 +351,87 @@ export async function runAutomations(options: { automationId?: string; accountId
     }
   };
 
-  // Fluxos com movimento nas últimas 2 horas (alguém comentou a palavra): esses são lidos com mais frequência.
-  const { data: recentRuns } = await db()
-    .from("automation_runs")
-    .select("automation_id")
-    .gte("created_at", new Date(Date.now() - 2 * 3600_000).toISOString())
-    .limit(1000)
-    .returns<{ automation_id: string }[]>();
-  const activeIds = new Set((recentRuns ?? []).map((r) => r.automation_id));
+  const polledAt = (a: AutomationRow) => (a.last_polled_at ? new Date(a.last_polled_at).getTime() : 0);
 
-  const queue = [...(data ?? [])];
-  const worker = async () => {
-    for (let next = queue.shift(); next; next = queue.shift()) await processFlow(next);
+  /**
+   * Comentários de uma conta: UMA chamada traz os comentários mais novos dos posts recentes, e só os fluxos
+   * com comentário novo que bate com a palavra seguem adiante. Devolve o que ainda precisa ser processado.
+   */
+  const readAccount = async (flows: AutomationRow[]): Promise<(() => Promise<void>)[]> => {
+    const pace = metaPace();
+    if (pace === "parado") {
+      skipped(flows.length);
+      return [];
+    }
+    const account = flows[0].accounts!;
+    // A última leitura da conta fica registrada nos próprios fluxos (last_polled_at).
+    if (Date.now() - Math.max(...flows.map(polledAt)) < COMMENTS_EVERY_MS[pace]) {
+      skipped(flows.length);
+      return [];
+    }
+
+    if (!tokens.has(account.id)) tokens.set(account.id, decryptSecret(account.access_token_enc));
+    const token = tokens.get(account.id)!;
+    const readAt = new Date();
+    let recent: Awaited<ReturnType<typeof listRecentCommentsByMedia>> | null = null;
+    try {
+      recent = await clock("meta_comentarios", () => listRecentCommentsByMedia(token, account.ig_user_id));
+    } catch (err) {
+      report.errors.push({ automationId: `conta ${account.id}`, error: `Comentários: ${errorMessage(err)}` });
+      if (noteRateLimit(err)) return [];
+      // A lista falhou por outro motivo: os fluxos são lidos um a um, devagar (abaixo).
+    }
+
+    const work: (() => Promise<void>)[] = [];
+    const quiet: string[] = [];
+    for (const flow of flows) {
+      const entry = recent?.get(flow.media_id);
+      if (!entry) {
+        // Post antigo (fora da lista dos recentes) ou lista indisponível: lido sozinho, de vez em quando.
+        if (Date.now() - polledAt(flow) >= OLD_POST_EVERY_MS[pace]) work.push(() => processFlow(flow));
+        else skipped();
+        continue;
+      }
+      const cutoff = commentCutoff(flow);
+      const fresh = entry.comments.filter((c) => new Date(c.timestamp).getTime() >= cutoff);
+      if (entry.more && fresh.length > 0 && fresh.length === entry.comments.length) {
+        // Chegaram mais comentários do que a lista traz: lê o post inteiro.
+        work.push(() => processFlow(flow));
+      } else if (fresh.some((c) => findKeyword(c.text, flow.keywords) !== null)) {
+        work.push(() => processFlow(flow, { comments: fresh, readAt }));
+      } else {
+        quiet.push(flow.id);
+      }
+    }
+    // Fluxos sem comentário novo com a palavra: só registra a leitura, numa operação.
+    if (quiet.length > 0) {
+      await db().from("automations").update({ last_polled_at: readAt.toISOString(), last_error: null }).in("id", quiet);
+    }
+    return work;
   };
+
+  const commentFlows = (data ?? []).filter(
+    (a) => a.template !== STORY_TEMPLATE && a.accounts && a.accounts.status !== "expired",
+  );
+  report.automations += commentFlows.length;
   const flowsStart = Date.now();
+  const queue: (() => Promise<void>)[] = [];
+  if (manual) {
+    queue.push(...commentFlows.map((flow) => () => processFlow(flow)));
+  } else {
+    const byAccount = new Map<string, AutomationRow[]>();
+    for (const flow of commentFlows) byAccount.set(flow.account_id, [...(byAccount.get(flow.account_id) ?? []), flow]);
+    for (const flows of byAccount.values()) queue.push(...(await readAccount(flows)));
+  }
+  const worker = async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) await next();
+  };
   await Promise.all(Array.from({ length: Math.min(FLOW_CONCURRENCY, queue.length) }, worker));
   timings.comentarios_total = Date.now() - flowsStart;
 
   report.metaUsagePct = getMetaUsage().pct;
   if (pauseSaved) await pauseSaved;
   else if (report.errors.length === 0) await clearMetaPauseLevel();
-
-  // Quem comentou agora e caiu no portão (ou ganhou mensagem seguinte) já pode ter respondido: confere de novo.
-  if (report.gated > 0 || report.sent > 0) await direct();
 
   return report;
 }
@@ -395,11 +448,16 @@ async function acquireLock(automationId: string): Promise<boolean> {
   return (data ?? []).length > 0;
 }
 
-/** Comentários feitos depois do início do gatilho e depois da última leitura (com folga de 15 min). */
-async function fetchNewComments(token: string, automation: AutomationRow): Promise<InstagramComment[]> {
+/** A partir de quando um comentário é novo: início do gatilho e última leitura (com folga de 15 min). */
+function commentCutoff(automation: AutomationRow): number {
   const startsAt = new Date(automation.starts_at).getTime();
   const lastPolled = automation.last_polled_at ? new Date(automation.last_polled_at).getTime() - OVERLAP_MS : 0;
-  const cutoff = Math.max(startsAt, lastPolled, Date.now() - PRIVATE_REPLY_WINDOW);
+  return Math.max(startsAt, lastPolled, Date.now() - PRIVATE_REPLY_WINDOW);
+}
+
+/** Lê o post: comentários novos, do mais novo para o mais velho. */
+async function fetchNewComments(token: string, automation: AutomationRow): Promise<InstagramComment[]> {
+  const cutoff = commentCutoff(automation);
 
   const result: InstagramComment[] = [];
   let after: string | undefined;
@@ -736,10 +794,10 @@ async function runFollowGates(
       const lastTapAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
       const stillChecking = Boolean(gate.last_user_message_id) && now - lastTapAt <= GATE_CHECK_AFTER_TAP_MS;
       if (!hasNewTap && !stillChecking) continue;
-      // Cada conferência de "segue?" é um pedido à Meta, e ela limita os pedidos por hora: no 1º minuto depois
-      // do toque confere a cada 4 s; depois, a cada 30 s.
+      // Cada conferência de "segue?" é um pedido à Meta, e ela limita os pedidos por hora: nos 2 primeiros
+      // minutos depois do toque confere a cada leitura do direct; depois, a cada 2 min.
       const sinceCheck = gate.last_checked_at ? now - new Date(gate.last_checked_at).getTime() : Infinity;
-      if (!hasNewTap && sinceCheck < (now - lastTapAt <= 60_000 ? 4_000 : 30_000)) continue;
+      if (!hasNewTap && sinceCheck < (now - lastTapAt <= GATE_QUICK_CHECK_MS ? 4_000 : GATE_SLOW_CHECK_INTERVAL)) continue;
       // A Meta pediu para esperar: nenhuma conferência nem envio até o prazo.
       if (Date.now() < metaPausedUntil) continue;
 
@@ -1060,52 +1118,6 @@ async function privateReplyBudget(accountId: string): Promise<number> {
     .gt("updated_at", new Date(Date.now() - 60 * 60 * 1000).toISOString());
   if (error) throw new Error(`Supabase: ${error.message}`);
   return Math.max(0, Math.min(MAX_DMS_PER_ACCOUNT_PER_RUN, MAX_PRIVATE_REPLIES_PER_HOUR - (count ?? 0)));
-}
-
-/**
- * Conferência rápida do direct: enquanto houver fluxo de story ligado, ou alguém no portão que comentou ou
- * respondeu nos últimos 30 min, confere a cada 2 s até o prazo (a próxima rodada do cron continua depois).
- */
-export async function watchFollowGates(deadline: number): Promise<number> {
-  await loadMetaPause();
-  if (metaPace() !== "normal") return 0;
-  const report = { automations: 0, matched: 0, sent: 0, failed: 0, duplicates: 0, gateDelivered: 0, gateNudged: 0, followups: 0, errors: [] } as unknown as EngineReport;
-  const tokens = new Map<string, string>();
-  const { data: stories } = await db()
-    .from("automations")
-    .select(
-      "id, account_id, media_id, template, keywords, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text, starts_at, last_polled_at, accounts(id, ig_user_id, username, access_token_enc, status)",
-    )
-    .eq("active", true)
-    .eq("template", STORY_TEMPLATE)
-    .returns<AutomationRow[]>();
-  let rounds = 0;
-  while (Date.now() + FAST_GATE_INTERVAL < deadline) {
-    const since = new Date(Date.now() - FAST_GATE_WINDOW).toISOString();
-    const { count } = await db()
-      .from("follow_gates")
-      .select("id", { count: "exact", head: true })
-      .in("status", ["waiting_reply", "waiting_follow"])
-      .or(`created_at.gt.${since},last_user_message_at.gt.${since}`);
-    // Conferência extra só para quem está no portão esperando o "Já segui"; story fica com a rodada normal.
-    if (!count) break;
-    // Medidor da Meta alto: sem conferências extras (a rodada normal continua atendendo).
-    if (metaPace() !== "normal") break;
-    // Com alguém no portão, confere a cada 2 s. Só por causa de story, uma conferência a mais no meio da
-    // rodada basta (cada leitura do direct é uma chamada à Meta, e ela limita os pedidos por hora).
-    const wait = count ? FAST_GATE_INTERVAL : STORY_RECHECK_INTERVAL;
-    if (Date.now() + wait >= deadline) break;
-    await new Promise((r) => setTimeout(r, wait));
-    try {
-      const cache: DirectCache = new Map();
-      if (stories?.length) await runStoryReplies(report, tokens, stories, cache);
-      if (count) await runFollowGates(report, tokens, undefined, undefined, cache);
-    } catch (err) {
-      console.error("[direct rapido]", errorMessage(err));
-    }
-    rounds++;
-  }
-  return rounds;
 }
 
 /**

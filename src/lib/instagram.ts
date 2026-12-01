@@ -301,18 +301,54 @@ export async function listComments(
   const paging = (json.paging ?? {}) as Json;
   const cursors = (paging.cursors ?? {}) as Json;
   return {
-    comments: data.map((item) => {
-      const from = (item.from ?? {}) as Json;
-      return {
-        id: String(item.id),
-        text: str(item.text) ?? "",
-        timestamp: str(item.timestamp) ?? "",
-        fromId: from.id != null ? String(from.id) : null,
-        username: str(from.username) ?? str(item.username),
-      };
-    }),
+    comments: data.map(toComment),
     next: paging.next && typeof cursors.after === "string" ? cursors.after : null,
   };
+}
+
+function toComment(item: Json): InstagramComment {
+  const from = (item.from ?? {}) as Json;
+  return {
+    id: String(item.id),
+    text: str(item.text) ?? "",
+    timestamp: str(item.timestamp) ?? "",
+    fromId: from.id != null ? String(from.id) : null,
+    username: str(from.username) ?? str(item.username),
+  };
+}
+
+export type RecentComments = {
+  /** Comentários mais novos do post (do mais novo para o mais velho). */
+  comments: InstagramComment[];
+  /** O post tem mais comentários além destes. */
+  more: boolean;
+};
+
+/**
+ * Comentários mais novos dos posts mais recentes da conta, em UMA chamada (em vez de uma por post).
+ * A Meta limita os pedidos por hora: com dezenas de fluxos, ler post por post estoura o limite.
+ * Devolve um mapa: ID do post → os comentários mais novos dele.
+ */
+export async function listRecentCommentsByMedia(
+  token: string,
+  igUserId: string,
+  mediaLimit = 50,
+  commentsPerMedia = 10,
+): Promise<Map<string, RecentComments>> {
+  const json = await graphGet(`${igUserId}/media`, token, {
+    fields: `id,comments.limit(${commentsPerMedia}){id,text,timestamp,username,from{id,username}}`,
+    limit: String(mediaLimit),
+  });
+  const result = new Map<string, RecentComments>();
+  for (const media of Array.isArray(json.data) ? (json.data as Json[]) : []) {
+    const edge = (media.comments ?? {}) as Json;
+    const data = Array.isArray(edge.data) ? (edge.data as Json[]) : [];
+    result.set(String(media.id), {
+      comments: data.map(toComment),
+      more: Boolean((edge.paging as Json | undefined)?.next),
+    });
+  }
+  return result;
 }
 
 /** Botões de resposta rápida (a Meta aceita até 13, com até 20 caracteres cada). */
