@@ -58,6 +58,8 @@ export const GATE_BUTTON = "Já segui ✅";
 const GATE_BUTTON_FALLBACK = '\n\nDepois de seguir, me responde "Já segui" aqui 👇';
 const isGate = (template: string) => GATE_TEMPLATES.has(template);
 const STORY_TEMPLATE = "story_reply";
+/** Quantos fluxos de comentário são lidos ao mesmo tempo. */
+const FLOW_CONCURRENCY = 8;
 /** Só o toque em "Já segui" (ou a pessoa escrevendo "segui") faz o sistema responder no portão. */
 const isGateTap = (text: string | null) => text != null && normalize(text).includes("segui");
 /** Depois do último "Já segui", confere se a pessoa seguiu por até 15 min (só leitura, nenhuma mensagem). */
@@ -105,7 +107,7 @@ export type EngineReport = {
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** Roda todos os gatilhos ativos, ou só um (botão "Verificar agora"). */
-export async function runAutomations(options: { automationId?: string } = {}): Promise<EngineReport> {
+export async function runAutomations(options: { automationId?: string; accountId?: string } = {}): Promise<EngineReport> {
   const report: EngineReport = {
     startedAt: new Date().toISOString(),
     automations: 0,
@@ -128,28 +130,52 @@ export async function runAutomations(options: { automationId?: string } = {}): P
     )
     .eq("active", true);
   if (options.automationId) query = query.eq("id", options.automationId);
+  if (options.accountId) query = query.eq("account_id", options.accountId);
   const { data, error } = await query.returns<AutomationRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
 
   const tokens = new Map<string, string>();
-  const dmBudget = new Map<string, number>();
+  // Limite de respostas privadas por conta: consultado uma vez (a consulta fica guardada) e descontado conforme envia.
+  const dmBudget = new Map<string, Promise<number>>();
+  const dmUsed = new Map<string, number>();
 
-  for (const automation of data ?? []) {
+  // 1º o direct, que é onde a pessoa está esperando: resposta a story, "Já segui" e mensagem seguinte.
+  const direct = async () => {
+    try {
+      await runStoryReplies(report, tokens, (data ?? []).filter((a) => a.template === STORY_TEMPLATE));
+    } catch (err) {
+      report.errors.push({ automationId: options.automationId ?? "story", error: errorMessage(err) });
+    }
+    try {
+      await runFollowGates(report, tokens, options.automationId, options.accountId);
+    } catch (err) {
+      report.errors.push({ automationId: options.automationId ?? "portao", error: errorMessage(err) });
+    }
+    try {
+      await runFollowups(report, tokens, options.automationId, options.accountId);
+    } catch (err) {
+      report.errors.push({ automationId: options.automationId ?? "seguinte", error: errorMessage(err) });
+    }
+  };
+  await direct();
+
+  // 2º os comentários: vários fluxos ao mesmo tempo (um por um, 36 fluxos levavam quase 1 minuto).
+  const processFlow = async (automation: AutomationRow) => {
     const account = automation.accounts;
-    if (!account || account.status === "expired") continue;
-    // Fluxos de story não leem comentários: são atendidos pelo direct, mais abaixo.
-    if (automation.template === STORY_TEMPLATE) continue;
+    if (!account || account.status === "expired") return;
+    // Fluxos de story não leem comentários: são atendidos pelo direct, acima.
+    if (automation.template === STORY_TEMPLATE) return;
     report.automations++;
 
     if (!(await acquireLock(automation.id))) {
       report.skippedLocked++;
-      continue;
+      return;
     }
 
     try {
       if (!tokens.has(account.id)) tokens.set(account.id, decryptSecret(account.access_token_enc));
       const token = tokens.get(account.id)!;
-      if (!dmBudget.has(account.id)) dmBudget.set(account.id, await privateReplyBudget(account.id));
+      if (!dmBudget.has(account.id)) dmBudget.set(account.id, privateReplyBudget(account.id));
 
       const pollStartedAt = new Date();
       const comments = await fetchNewComments(token, automation);
@@ -162,7 +188,8 @@ export async function runAutomations(options: { automationId?: string } = {}): P
 
       let budgetExhausted = false;
       for (const { comment, keyword } of candidates) {
-        if ((dmBudget.get(account.id) ?? 0) <= 0) {
+        const used = dmUsed.get(account.id) ?? 0;
+        if ((await dmBudget.get(account.id)!) - used <= 0) {
           budgetExhausted = true;
           break;
         }
@@ -172,7 +199,7 @@ export async function runAutomations(options: { automationId?: string } = {}): P
         if (outcome === "sent" || outcome === "gated") {
           if (outcome === "sent") report.sent++;
           else report.gated++;
-          dmBudget.set(account.id, (dmBudget.get(account.id) ?? 0) - 1);
+          dmUsed.set(account.id, (dmUsed.get(account.id) ?? 0) + 1);
         } else if (outcome === "duplicate") report.duplicates++;
         else if (outcome === "failed") report.failed++;
       }
@@ -191,23 +218,16 @@ export async function runAutomations(options: { automationId?: string } = {}): P
       report.errors.push({ automationId: automation.id, error: message });
       await db().from("automations").update({ last_error: message, locked_until: null }).eq("id", automation.id);
     }
-  }
+  };
 
-  try {
-    await runFollowGates(report, tokens, options.automationId);
-  } catch (err) {
-    report.errors.push({ automationId: options.automationId ?? "portao", error: errorMessage(err) });
-  }
-  try {
-    await runStoryReplies(report, tokens, (data ?? []).filter((a) => a.template === STORY_TEMPLATE));
-  } catch (err) {
-    report.errors.push({ automationId: options.automationId ?? "story", error: errorMessage(err) });
-  }
-  try {
-    await runFollowups(report, tokens, options.automationId);
-  } catch (err) {
-    report.errors.push({ automationId: options.automationId ?? "seguinte", error: errorMessage(err) });
-  }
+  const queue = [...(data ?? [])];
+  const worker = async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) await processFlow(next);
+  };
+  await Promise.all(Array.from({ length: Math.min(FLOW_CONCURRENCY, queue.length) }, worker));
+
+  // Quem comentou agora e caiu no portão (ou ganhou mensagem seguinte) já pode ter respondido: confere de novo.
+  if (report.gated > 0 || report.sent > 0) await direct();
 
   return report;
 }
@@ -476,7 +496,7 @@ type GateRow = {
  * e, dentro das 24h da Meta, confere se já segue. Segue → manda o link. Não segue → lembrete
  * (um por resposta da pessoa).
  */
-async function runFollowGates(report: EngineReport, tokens: Map<string, string>, automationId?: string) {
+async function runFollowGates(report: EngineReport, tokens: Map<string, string>, automationId?: string, onlyAccountId?: string) {
   const now = Date.now();
 
   // Portões velhos demais são encerrados.
@@ -493,6 +513,7 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
     )
     .in("status", ["waiting_reply", "waiting_follow"]);
   if (automationId) query = query.eq("automation_id", automationId);
+  if (onlyAccountId) query = query.eq("account_id", onlyAccountId);
   const { data, error } = await query.returns<GateRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
 
@@ -508,7 +529,14 @@ async function runFollowGates(report: EngineReport, tokens: Map<string, string>,
     const token = tokens.get(accountId)!;
 
     // Última mensagem de cada pessoa nas conversas recentes.
-    const conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
+    let conversations: Awaited<ReturnType<typeof listRecentConversations>>;
+    try {
+      conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    } catch (err) {
+      report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
+      continue;
+    }
     // Último "Já segui" de cada pessoa. Qualquer outra mensagem dela é ignorada pelo portão.
     const lastFromPerson = new Map<string, { id: string; createdTime: string }>();
     for (const conversation of conversations) {
@@ -735,7 +763,7 @@ type FollowupRow = {
 };
 
 /** Mensagens seguintes pendentes: quando a pessoa toca/responde no direct, manda a mensagem seguinte. */
-async function runFollowups(report: EngineReport, tokens: Map<string, string>, automationId?: string) {
+async function runFollowups(report: EngineReport, tokens: Map<string, string>, automationId?: string, onlyAccountId?: string) {
   const now = Date.now();
   await db()
     .from("followups")
@@ -750,6 +778,7 @@ async function runFollowups(report: EngineReport, tokens: Map<string, string>, a
     )
     .eq("status", "waiting_reply");
   if (automationId) query = query.eq("automation_id", automationId);
+  if (onlyAccountId) query = query.eq("account_id", onlyAccountId);
   const { data, error } = await query.returns<FollowupRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
 
@@ -763,7 +792,14 @@ async function runFollowups(report: EngineReport, tokens: Map<string, string>, a
     const account = items[0].accounts!;
     if (!tokens.has(accountId)) tokens.set(accountId, decryptSecret(account.access_token_enc));
     const token = tokens.get(accountId)!;
-    const conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
+    let conversations: Awaited<ReturnType<typeof listRecentConversations>>;
+    try {
+      conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    } catch (err) {
+      report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
+      continue;
+    }
     const lastFromPerson = new Map<string, number>();
     for (const conversation of conversations) {
       for (const message of conversation.messages) {
@@ -825,12 +861,20 @@ async function privateReplyBudget(accountId: string): Promise<number> {
 }
 
 /**
- * Conferência rápida do portão: enquanto houver alguém que comentou ou respondeu nos últimos 30 min,
- * confere a cada 2 s até o prazo (a próxima rodada do cron continua depois).
+ * Conferência rápida do direct: enquanto houver fluxo de story ligado, ou alguém no portão que comentou ou
+ * respondeu nos últimos 30 min, confere a cada 2 s até o prazo (a próxima rodada do cron continua depois).
  */
 export async function watchFollowGates(deadline: number): Promise<number> {
-  const report = { gateDelivered: 0, gateNudged: 0, followups: 0, errors: [] } as unknown as EngineReport;
+  const report = { automations: 0, matched: 0, sent: 0, failed: 0, duplicates: 0, gateDelivered: 0, gateNudged: 0, followups: 0, errors: [] } as unknown as EngineReport;
   const tokens = new Map<string, string>();
+  const { data: stories } = await db()
+    .from("automations")
+    .select(
+      "id, account_id, media_id, template, keywords, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text, starts_at, last_polled_at, accounts(id, ig_user_id, username, access_token_enc, status)",
+    )
+    .eq("active", true)
+    .eq("template", STORY_TEMPLATE)
+    .returns<AutomationRow[]>();
   let rounds = 0;
   while (Date.now() + FAST_GATE_INTERVAL < deadline) {
     const since = new Date(Date.now() - FAST_GATE_WINDOW).toISOString();
@@ -839,12 +883,13 @@ export async function watchFollowGates(deadline: number): Promise<number> {
       .select("id", { count: "exact", head: true })
       .in("status", ["waiting_reply", "waiting_follow"])
       .or(`created_at.gt.${since},last_user_message_at.gt.${since}`);
-    if (!count) break;
+    if (!count && !stories?.length) break;
     await new Promise((r) => setTimeout(r, FAST_GATE_INTERVAL));
     try {
-      await runFollowGates(report, tokens);
+      if (stories?.length) await runStoryReplies(report, tokens, stories);
+      if (count) await runFollowGates(report, tokens);
     } catch (err) {
-      console.error("[portao rapido]", errorMessage(err));
+      console.error("[direct rapido]", errorMessage(err));
     }
     rounds++;
   }
@@ -869,7 +914,14 @@ async function runStoryReplies(report: EngineReport, tokens: Map<string, string>
     const token = tokens.get(accountId)!;
     report.automations += flows.length;
 
-    const conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
+    let conversations: Awaited<ReturnType<typeof listRecentConversations>>;
+    try {
+      conversations = await listRecentConversations(token, account.ig_user_id, 50);
+    } catch (err) {
+      report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
+      continue;
+    }
     for (const conversation of conversations) {
       for (const message of conversation.messages) {
         if (!message.storyReply || !message.fromId || message.fromId === account.ig_user_id) continue;
