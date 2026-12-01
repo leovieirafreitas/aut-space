@@ -136,15 +136,47 @@ const errorMessage = (err: unknown) => (err instanceof Error ? err.message : Str
 
 /** Enquanto a Meta estiver recusando por excesso de pedidos, o direct espera até este instante. */
 let metaPausedUntil = 0;
-const META_PAUSE_MS = 3 * 60 * 1000;
-/** Erro de limite de pedidos da Meta (#4, #17, #32, #613)? Se for, pausa tudo que fala com a Meta. */
+/** Nível da pausa (cada novo bloqueio seguido dobra o tempo: 5, 10, 20, 40, 60 min). */
+let metaPauseLevel = 0;
+let pauseSaved: PromiseLike<unknown> | null = null;
+
+/** Erro de limite de pedidos da Meta (#4, #17, #32, #613)? Se for, pausa tudo que fala com a Meta, em todos os servidores. */
 function noteRateLimit(err: unknown): boolean {
   const limited = /\(#(4|17|32|613)\)|request limit|rate limit/i.test(errorMessage(err));
-  if (limited) {
+  if (limited && Date.now() >= metaPausedUntil - 5_000) {
+    // A Meta orienta parar de vez: chamar durante o bloqueio só aumenta a conta e prolonga o bloqueio.
+    const minutes = Math.min(60, 5 * 2 ** metaPauseLevel);
     const regain = getMetaUsage().regainMinutes;
-    metaPausedUntil = Date.now() + Math.max(META_PAUSE_MS, regain * 60_000);
+    metaPausedUntil = Date.now() + Math.max(minutes, regain) * 60_000;
+    metaPauseLevel = Math.min(metaPauseLevel + 1, 5);
+    pauseSaved = db()
+      .from("accounts")
+      .update({ meta_paused_until: new Date(metaPausedUntil).toISOString(), meta_pause_level: metaPauseLevel })
+      .neq("status", "expired")
+      .then(() => null, () => null);
   }
   return limited;
+}
+
+/** Lê a pausa compartilhada (vale para todos os servidores) antes de falar com a Meta. */
+async function loadMetaPause() {
+  const { data } = await db()
+    .from("accounts")
+    .select("meta_paused_until, meta_pause_level")
+    .neq("status", "expired")
+    .order("meta_paused_until", { ascending: false, nullsFirst: false })
+    .limit(1)
+    .maybeSingle<{ meta_paused_until: string | null; meta_pause_level: number }>();
+  if (!data) return;
+  metaPausedUntil = Math.max(metaPausedUntil, data.meta_paused_until ? new Date(data.meta_paused_until).getTime() : 0);
+  metaPauseLevel = Math.max(metaPauseLevel, data.meta_pause_level ?? 0);
+}
+
+/** Uma rodada inteira sem bloqueio depois de uma pausa: volta o nível ao zero. */
+async function clearMetaPauseLevel() {
+  if (metaPauseLevel === 0 || Date.now() < metaPausedUntil) return;
+  metaPauseLevel = 0;
+  await db().from("accounts").update({ meta_pause_level: 0 }).neq("status", "expired");
 }
 
 /**
@@ -167,9 +199,9 @@ function metaPace(): "normal" | "devagar" | "essencial" | "parado" {
   return "normal";
 }
 
-/** Post com movimento (comentário recente) ou fluxo novo: lido a cada 20 s. O resto, a cada 3 min. */
-const ACTIVE_POLL_MS = 20_000;
-const IDLE_POLL_MS = 3 * 60_000;
+/** Post com movimento (comentário recente) ou fluxo novo: lido a cada 30 s. O resto, a cada 10 min. */
+const ACTIVE_POLL_MS = 30_000;
+const IDLE_POLL_MS = 10 * 60_000;
 function pollIntervalFor(automation: AutomationRow, activeIds: Set<string>): number | null {
   const pace = metaPace();
   if (pace === "parado") return null;
@@ -196,6 +228,9 @@ export async function runAutomations(options: { automationId?: string; accountId
     followups: 0,
     errors: [],
   };
+
+  await loadMetaPause();
+  if (metaPace() === "parado") return report;
 
   let query = db()
     .from("automations")
@@ -339,6 +374,8 @@ export async function runAutomations(options: { automationId?: string; accountId
   timings.comentarios_total = Date.now() - flowsStart;
 
   report.metaUsagePct = getMetaUsage().pct;
+  if (pauseSaved) await pauseSaved;
+  else if (report.errors.length === 0) await clearMetaPauseLevel();
 
   // Quem comentou agora e caiu no portão (ou ganhou mensagem seguinte) já pode ter respondido: confere de novo.
   if (report.gated > 0 || report.sent > 0) await direct();
@@ -1030,6 +1067,8 @@ async function privateReplyBudget(accountId: string): Promise<number> {
  * respondeu nos últimos 30 min, confere a cada 2 s até o prazo (a próxima rodada do cron continua depois).
  */
 export async function watchFollowGates(deadline: number): Promise<number> {
+  await loadMetaPause();
+  if (metaPace() !== "normal") return 0;
   const report = { automations: 0, matched: 0, sent: 0, failed: 0, duplicates: 0, gateDelivered: 0, gateNudged: 0, followups: 0, errors: [] } as unknown as EngineReport;
   const tokens = new Map<string, string>();
   const { data: stories } = await db()
@@ -1048,7 +1087,8 @@ export async function watchFollowGates(deadline: number): Promise<number> {
       .select("id", { count: "exact", head: true })
       .in("status", ["waiting_reply", "waiting_follow"])
       .or(`created_at.gt.${since},last_user_message_at.gt.${since}`);
-    if (!count && !stories?.length) break;
+    // Conferência extra só para quem está no portão esperando o "Já segui"; story fica com a rodada normal.
+    if (!count) break;
     // Medidor da Meta alto: sem conferências extras (a rodada normal continua atendendo).
     if (metaPace() !== "normal") break;
     // Com alguém no portão, confere a cada 2 s. Só por causa de story, uma conferência a mais no meio da
