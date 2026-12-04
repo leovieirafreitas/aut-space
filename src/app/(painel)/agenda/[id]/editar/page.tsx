@@ -6,6 +6,7 @@ import { getScheduledPost } from "@/lib/agenda";
 import { requireSession } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { EditForm } from "./edit-form";
+import { currentOwner } from "@/lib/owner";
 
 export const metadata: Metadata = { title: "Editar post" };
 
@@ -31,6 +32,7 @@ async function Content({ params }: { params: PageProps<"/agenda/[id]/editar">["p
   const { data: account } = await db()
     .from("accounts")
     .select("id")
+    .eq("owner", await currentOwner())
     .neq("status", "expired")
     .order("connected_at", { ascending: true })
     .limit(1)

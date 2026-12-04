@@ -22,6 +22,7 @@ const CONNECT_ERRORS: Record<string, string> = {
   sem_conta: "Nenhuma conta do Instagram foi compartilhada no login. Conecte de novo e marque as contas.",
   nao_permitida: "Nenhuma das contas escolhidas está na lista de contas que podem entrar (ALLOWED_IG_USERNAMES).",
   banco: "O Instagram deixou entrar, mas a conta não foi salva no Supabase. A migration já rodou?",
+  outro_login: "Essa conta do Instagram já está conectada em outro login do Aut Space.",
   config: "Falta configurar o app. Preencha o .env.local seguindo o README.",
 };
 

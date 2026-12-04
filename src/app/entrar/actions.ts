@@ -26,9 +26,12 @@ export async function loginAction(_prev: LoginState, formData: FormData): Promis
 
   let ok = false;
   try {
-    const sameEmail = safeEqual(email, env.adminEmail);
+    // Login principal ou, se estiver ligado, o do analista da Meta (que entra num espaço separado).
+    const reviewer = env.reviewer;
+    const isReviewer = reviewer !== null && safeEqual(email, reviewer.email);
+    const sameEmail = isReviewer || safeEqual(email, env.adminEmail);
     // Confere a senha mesmo com e-mail errado, para o tempo de resposta não entregar qual dos dois errou.
-    const samePassword = await verifyPassword(password, env.adminPasswordHash);
+    const samePassword = await verifyPassword(password, isReviewer ? reviewer.passwordHash : env.adminPasswordHash);
     ok = sameEmail && samePassword;
   } catch {
     return { error: "O login não está configurado no servidor (ADMIN_EMAIL e ADMIN_PASSWORD_HASH).", email };

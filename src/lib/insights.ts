@@ -1,6 +1,8 @@
 import "server-only";
 import { db } from "./db";
-import { getAccountTimeZone } from "./timezone";
+import { currentOwner } from "./owner";
+import type { Owner } from "./session";
+import { DEFAULT_TIME_ZONE, isValidTimeZone } from "./timezone";
 import { decryptSecret } from "./crypto";
 import { graphGet, listMediaPage, type InstagramMedia } from "./instagram";
 
@@ -247,14 +249,18 @@ type AccountRow = {
   followers_count: number | null;
   access_token_enc: string;
   status: string;
+  timezone: string | null;
 };
 
-const ACCOUNT_COLUMNS = "id, ig_user_id, username, followers_count, access_token_enc, status";
+const ACCOUNT_COLUMNS = "id, ig_user_id, username, followers_count, access_token_enc, status, timezone";
 
+/** Primeira conta do dono de quem está usando o painel. */
 async function firstAccount(): Promise<AccountRow | null> {
+  const owner = await currentOwner();
   const { data } = await db()
     .from("accounts")
     .select(ACCOUNT_COLUMNS)
+    .eq("owner", owner)
     .neq("status", "expired")
     .order("connected_at", { ascending: true })
     .limit(1)
@@ -279,13 +285,14 @@ export async function getStoredDashboard(period: Period): Promise<StoredDashboar
     : null;
 }
 
-/** Busca na Meta os períodos de 7 e 30 dias e guarda no banco. Devolve quantas contas foram atualizadas. */
-export async function refreshDashboards(): Promise<number> {
-  const { data: accounts } = await db()
-    .from("accounts")
-    .select(ACCOUNT_COLUMNS)
-    .neq("status", "expired")
-    .returns<AccountRow[]>();
+/**
+ * Busca na Meta os períodos de 7 e 30 dias e guarda no banco. Devolve quantas contas foram atualizadas.
+ * No painel atualiza só as contas de quem pediu; o cron diário passa { all: true }.
+ */
+export async function refreshDashboards(options: { all?: boolean; owner?: Owner } = {}): Promise<number> {
+  let query = db().from("accounts").select(ACCOUNT_COLUMNS).neq("status", "expired");
+  if (!options.all) query = query.eq("owner", options.owner ?? (await currentOwner()));
+  const { data: accounts } = await query.returns<AccountRow[]>();
   let done = 0;
   for (const account of accounts ?? []) {
     const [week, month] = await Promise.all([fetchDashboard(account, 7), fetchDashboard(account, 30)]);
@@ -343,7 +350,7 @@ async function fetchDashboard(account: AccountRow, period: Period): Promise<Dash
     reachDaily,
     followerDaily,
     posts,
-    weekdays: weekdayBuckets(page.media, await getAccountTimeZone()),
+    weekdays: weekdayBuckets(page.media, account.timezone && isValidTimeZone(account.timezone) ? account.timezone : DEFAULT_TIME_ZONE),
     funnel,
     errors,
   };

@@ -1,5 +1,6 @@
 import "server-only";
 import { db } from "./db";
+import { currentOwner, ownerOrNull } from "./owner";
 import { setRequestTimeZone } from "./format";
 
 export const DEFAULT_TIME_ZONE = "America/Sao_Paulo";
@@ -15,10 +16,11 @@ export function isValidTimeZone(tz: string): boolean {
 
 /** Fuso salvo na conta (vem do navegador de quem usa o painel). */
 export async function getAccountTimeZone(): Promise<string> {
-  const { data } = await db()
-    .from("accounts")
-    .select("timezone")
-    .neq("status", "expired")
+  // No painel, o fuso da conta de quem entrou. Sem sessão (rotinas internas), o da primeira conta.
+  const owner = await ownerOrNull();
+  let query = db().from("accounts").select("timezone").neq("status", "expired");
+  if (owner) query = query.eq("owner", owner);
+  const { data } = await query
     .order("connected_at", { ascending: true })
     .limit(1)
     .maybeSingle<{ timezone: string | null }>();
@@ -35,7 +37,7 @@ export async function applyAccountTimeZone(): Promise<string> {
 
 export async function saveAccountTimeZone(tz: string) {
   if (!isValidTimeZone(tz)) return;
-  await db().from("accounts").update({ timezone: tz }).neq("timezone", tz);
+  await db().from("accounts").update({ timezone: tz }).eq("owner", await currentOwner()).neq("timezone", tz);
 }
 
 /** Minutos de diferença do fuso para o UTC naquele instante (Manaus = -240). */

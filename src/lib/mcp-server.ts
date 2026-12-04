@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createMcpHandler } from "mcp-handler";
 import { db } from "./db";
 import { listAccounts } from "./accounts";
+import { currentOwner } from "./owner";
 import {
   createAutomation,
   getAutomation,
@@ -46,6 +47,7 @@ async function firstAccountWithToken() {
   const { data } = await db()
     .from("accounts")
     .select("id, ig_user_id, access_token_enc")
+    .eq("owner", await currentOwner())
     .neq("status", "expired")
     .order("connected_at", { ascending: true })
     .limit(1)

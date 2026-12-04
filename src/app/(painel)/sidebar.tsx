@@ -6,9 +6,9 @@ import { usePathname } from "next/navigation";
 import { Brand } from "@/components/brand";
 import { Icon, type IconName } from "@/components/icons";
 
-export type SidebarProfile = { email: string; username: string | null; pictureUrl: string | null } | null;
+export type SidebarProfile = { email: string; username: string | null; pictureUrl: string | null; isAdmin: boolean } | null;
 
-type NavItem = { label: string; href: string; icon: IconName; hint?: string };
+type NavItem = { label: string; href: string; icon: IconName; hint?: string; adminOnly?: boolean };
 type NavGroup = { title: string; items: NavItem[] };
 
 export const NAV: NavGroup[] = [
@@ -32,7 +32,7 @@ export const NAV: NavGroup[] = [
     title: "Conta",
     items: [
       { label: "Contas", href: "/contas", icon: "instagram" },
-      { label: "Integrações", href: "/integracoes", icon: "layers", hint: "Claude via MCP" },
+      { label: "Integrações", href: "/integracoes", icon: "layers", hint: "Claude via MCP", adminOnly: true },
     ],
   },
 ];
@@ -113,7 +113,7 @@ export function Sidebar({ profile, storage = null }: { profile: SidebarProfile; 
             <div key={group.title} className="mt-4 first:mt-1">
               <p className="px-2.5 pb-1.5 text-[11.5px] font-medium text-fg-3">{group.title}</p>
               <ul className="grid gap-0.5">
-                {group.items.map((item) => {
+                {group.items.filter((item) => !item.adminOnly || profile?.isAdmin).map((item) => {
                   const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
                   return (
                     <li key={item.href}>

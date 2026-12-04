@@ -1,5 +1,6 @@
 import "server-only";
 import { db } from "./db";
+import { ownedAccountIds, ownsAccount } from "./owner";
 import { decryptSecret } from "./crypto";
 import { STORY_MEDIA_ID } from "./templates";
 import { getMedia, listMedia, listMediaPage, type InstagramMedia } from "./instagram";
@@ -112,11 +113,12 @@ function check<T>(result: { data: T; error: { message: string } | null }): T {
 export async function listAutomations(
   options: { archived?: boolean } = {},
 ): Promise<(Automation & { stats: AutomationStats })[]> {
-  let query = db().from("automations").select(COLUMNS).order("created_at", { ascending: false });
+  const ids = await ownedAccountIds();
+  let query = db().from("automations").select(COLUMNS).in("account_id", ids).order("created_at", { ascending: false });
   query = options.archived ? query.not("archived_at", "is", null) : query.is("archived_at", null);
   const rows = check(await query.returns<AutomationRow[]>());
   const runs = check(
-    await db().from("automation_runs").select("automation_id, dm_status").returns<{ automation_id: string; dm_status: string }[]>(),
+    await db().from("automation_runs").select("automation_id, dm_status").in("account_id", ids).returns<{ automation_id: string; dm_status: string }[]>(),
   );
   const stats = new Map<string, AutomationStats>();
   for (const run of runs ?? []) {
@@ -134,7 +136,10 @@ export async function listAutomations(
 }
 
 export async function getAutomation(id: string): Promise<Automation | null> {
-  const row = check(await db().from("automations").select(COLUMNS).eq("id", id).maybeSingle().returns<AutomationRow | null>());
+  const ids = await ownedAccountIds();
+  const row = check(
+    await db().from("automations").select(COLUMNS).eq("id", id).in("account_id", ids).maybeSingle().returns<AutomationRow | null>(),
+  );
   return row ? toAutomation(row) : null;
 }
 
@@ -158,6 +163,7 @@ export async function listRuns(automationId: string, limit = 50): Promise<Run[]>
       .from("automation_runs")
       .select("id, comment_id, commenter_username, comment_text, commented_at, keyword, dm_status, dm_error, reply_status, reply_error, created_at")
       .eq("automation_id", automationId)
+      .in("account_id", await ownedAccountIds())
       .order("created_at", { ascending: false })
       .limit(limit),
   );
@@ -195,6 +201,7 @@ export type NewAutomation = {
 
 /** Cria o gatilho já com os dados do post (miniatura, legenda, link) copiados da Meta. */
 export async function createAutomation(input: NewAutomation): Promise<string> {
+  if (!(await ownsAccount(input.accountId))) throw new Error("Conta não encontrada.");
   // Fluxo de story não tem post: nada para buscar na Meta.
   const media =
     input.mediaId === STORY_MEDIA_ID
@@ -236,23 +243,26 @@ export async function setAutomationActive(id: string, active: boolean) {
     await db()
       .from("automations")
       .update(active ? { active, starts_at: new Date().toISOString(), last_polled_at: null } : { active })
-      .eq("id", id),
+      .eq("id", id)
+      .in("account_id", await ownedAccountIds()),
   );
 }
 
 /** Quantos fluxos ativos (não arquivados) e arquivados existem. */
 export async function countAutomations() {
+  const ids = await ownedAccountIds();
   const [active, archived] = await Promise.all([
-    db().from("automations").select("id", { count: "exact", head: true }).is("archived_at", null),
-    db().from("automations").select("id", { count: "exact", head: true }).not("archived_at", "is", null),
+    db().from("automations").select("id", { count: "exact", head: true }).in("account_id", ids).is("archived_at", null),
+    db().from("automations").select("id", { count: "exact", head: true }).in("account_id", ids).not("archived_at", "is", null),
   ]);
   return { active: active.count ?? 0, archived: archived.count ?? 0 };
 }
 
 /** Edita um fluxo. Trocar de post copia de novo os dados do post da Meta. */
 export async function updateAutomation(id: string, input: NewAutomation) {
+  const ids = await ownedAccountIds();
   const current = check(
-    await db().from("automations").select("media_id").eq("id", id).single<{ media_id: string }>(),
+    await db().from("automations").select("media_id").eq("id", id).in("account_id", ids).single<{ media_id: string }>(),
   );
   let mediaFields = {};
   if (current && current.media_id !== input.mediaId && input.mediaId !== STORY_MEDIA_ID) {
@@ -285,7 +295,8 @@ export async function updateAutomation(id: string, input: NewAutomation) {
         followup_buttons: input.followupButtons,
         followup_label: input.followupLabel,
       })
-      .eq("id", id),
+      .eq("id", id)
+      .in("account_id", ids),
   );
 }
 
@@ -295,15 +306,17 @@ export async function setAutomationArchived(id: string, archived: boolean) {
     await db()
       .from("automations")
       .update(archived ? { archived_at: new Date().toISOString(), active: false } : { archived_at: null })
-      .eq("id", id),
+      .eq("id", id)
+      .in("account_id", await ownedAccountIds()),
   );
 }
 
 export async function deleteAutomation(id: string) {
-  check(await db().from("automations").delete().eq("id", id));
+  check(await db().from("automations").delete().eq("id", id).in("account_id", await ownedAccountIds()));
 }
 
 async function accountToken(accountId: string): Promise<string> {
+  if (!(await ownsAccount(accountId))) throw new Error("Conta não encontrada.");
   const row = check(
     await db().from("accounts").select("access_token_enc").eq("id", accountId).single<{ access_token_enc: string }>(),
   );
@@ -344,6 +357,7 @@ export async function listContacts(limit = 200): Promise<Contact[]> {
       .select(
         "id, username, first_seen_at, last_seen_at, interactions, dm_sent_count, last_comment_text, accounts(username), automations(name)",
       )
+      .in("account_id", await ownedAccountIds())
       .order("last_seen_at", { ascending: false })
       .limit(limit)
       .returns<
@@ -392,6 +406,7 @@ export async function listGates(automationId: string, limit = 100): Promise<Gate
       .from("follow_gates")
       .select("id, commenter_username, status, checks, last_user_message_at, last_checked_at, delivered_at, last_error, created_at")
       .eq("automation_id", automationId)
+      .in("account_id", await ownedAccountIds())
       .order("updated_at", { ascending: false })
       .limit(limit),
   );

@@ -17,6 +17,7 @@ import {
 import { db } from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
 import { createMediaContainer, getContainerStatus } from "@/lib/instagram";
+import { currentOwner } from "@/lib/owner";
 
 export async function cancelPostAction(formData: FormData) {
   await requireSession();
@@ -37,6 +38,7 @@ async function firstAccount() {
   const { data } = await db()
     .from("accounts")
     .select("id, ig_user_id, access_token_enc")
+    .eq("owner", await currentOwner())
     .neq("status", "expired")
     .order("connected_at", { ascending: true })
     .limit(1)

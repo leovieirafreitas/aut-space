@@ -1,7 +1,7 @@
 import "server-only";
 import { cookies } from "next/headers";
 import { connection } from "next/server";
-import { cookiesAreSecure } from "./env";
+import { cookiesAreSecure, env } from "./env";
 import { safeEqual, sign } from "./crypto";
 
 /*
@@ -14,14 +14,30 @@ export const SESSION_COOKIE = "aut_session";
 export const OAUTH_STATE_COOKIE = "aut_oauth_state";
 const MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 dias
 
+/**
+ * Dono dos dados. Cada conta do Instagram pertence a um dono, e cada login só vê as contas do seu dono.
+ * "admin" é o login principal; "reviewer" é o login do analista da Meta.
+ */
+export type Owner = "admin" | "reviewer";
+
 export type Session = {
   email: string;
+  /** Vem do e-mail, conferido a cada requisição: se o login do analista for desligado, a sessão dele cai. */
+  owner: Owner;
   /** Expiração em segundos desde 1970. */
   exp: number;
 };
 
-export function sealSession(data: Omit<Session, "exp">): string {
-  const session: Session = { ...data, exp: Math.floor(Date.now() / 1000) + MAX_AGE_SECONDS };
+/** Qual dono corresponde a este e-mail, ou null se o e-mail não tem mais acesso. */
+export function ownerForEmail(email: string): Owner | null {
+  if (safeEqual(email, env.adminEmail)) return "admin";
+  const reviewer = env.reviewer;
+  if (reviewer && safeEqual(email, reviewer.email)) return "reviewer";
+  return null;
+}
+
+export function sealSession(data: { email: string }): string {
+  const session = { email: data.email, exp: Math.floor(Date.now() / 1000) + MAX_AGE_SECONDS };
   const body = Buffer.from(JSON.stringify(session)).toString("base64url");
   return `${body}.${sign(body)}`;
 }
@@ -31,9 +47,11 @@ export function unsealSession(raw: string | undefined): Session | null {
   try {
     const [body, signature] = raw.split(".");
     if (!body || !signature || !safeEqual(signature, sign(body))) return null;
-    const session = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Session;
-    if (!session.email || session.exp * 1000 < Date.now()) return null;
-    return session;
+    const session = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as { email?: string; exp?: number };
+    if (!session.email || !session.exp || session.exp * 1000 < Date.now()) return null;
+    const owner = ownerForEmail(session.email);
+    if (!owner) return null;
+    return { email: session.email, owner, exp: session.exp };
   } catch {
     // Assinatura inválida, JSON quebrado ou SESSION_SECRET ausente: sem sessão.
     return null;

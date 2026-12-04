@@ -27,12 +27,13 @@ async function SidebarWithProfile() {
     const { data } = await db()
       .from("accounts")
       .select("username, profile_picture_url, timezone")
+      .eq("owner", session.owner)
       .neq("status", "expired")
       .order("connected_at", { ascending: true })
       .limit(1)
       .maybeSingle<{ username: string; profile_picture_url: string | null; timezone: string | null }>();
     timezone = data?.timezone ?? null;
-    profile = { email: session.email, username: data?.username ?? null, pictureUrl: data?.profile_picture_url ?? null };
+    profile = { email: session.email, username: data?.username ?? null, pictureUrl: data?.profile_picture_url ?? null, isAdmin: session.owner === "admin" };
   }
   // Espaço usado pelos arquivos guardados (vídeos e fotos de posts que ainda vão sair).
   const storage = session ? await getStorageUsage().catch(() => null) : null;

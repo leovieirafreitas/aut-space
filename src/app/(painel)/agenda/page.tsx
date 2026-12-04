@@ -12,6 +12,7 @@ import { formatDateTime } from "@/lib/format";
 import { cancelPostAction, deletePostAction } from "./actions";
 import { PostLink } from "./copy-link";
 import { PostPreview } from "./post-preview";
+import { currentOwner } from "@/lib/owner";
 
 export const metadata: Metadata = { title: "Agenda" };
 
@@ -53,6 +54,7 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
     db()
       .from("accounts")
       .select("id")
+      .eq("owner", await currentOwner())
       .neq("status", "expired")
       .order("connected_at", { ascending: true })
       .limit(1)

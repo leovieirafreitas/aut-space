@@ -1,5 +1,5 @@
 import "server-only";
-import { db } from "./db";
+import { ownsAccount } from "./owner";
 import { parseKeywords } from "./matching";
 import { getTemplate, STORY_MEDIA_ID } from "./templates";
 import type { NewAutomation } from "./automations";
@@ -51,8 +51,7 @@ export async function readFlowForm(formData: FormData): Promise<{ flow: NewAutom
   if (replyOn && !publicReplyText) return { error: "Escreva a resposta pública ou desligue essa opção." };
   if (publicReplyText.length > 300) return { error: "A resposta pública pode ter até 300 caracteres." };
 
-  const { data: account } = await db().from("accounts").select("id").eq("id", accountId).maybeSingle();
-  if (!account) return { error: "Conta não encontrada. Recarregue a página." };
+  if (!(await ownsAccount(accountId))) return { error: "Conta não encontrada. Recarregue a página." };
 
   return {
     flow: {

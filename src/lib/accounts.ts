@@ -2,6 +2,8 @@ import "server-only";
 import { db } from "./db";
 import { decryptSecret, encryptSecret } from "./crypto";
 import { getInstagramProfile, inspectToken, type InstagramProfile, type TokenInfo } from "./instagram";
+import { currentOwner } from "./owner";
+import type { Owner } from "./session";
 
 /*
   Camada de dados das contas. O token nunca sai daqui descriptografado,
@@ -91,19 +93,36 @@ function tokenColumns(token: TokenInfo, checkedAt: Date) {
   };
 }
 
+/** A conta já está conectada por outro dono: ninguém tira a conta de outro login. */
+export class AccountOwnedElsewhereError extends Error {
+  name = "AccountOwnedElsewhereError";
+}
+
 /** Salva (ou atualiza) uma conta conectada pelo login, com o token criptografado. */
 export async function saveConnectedAccount(input: {
   profile: InstagramProfile;
   accessToken: string;
   token: TokenInfo;
   clientBusinessId: string | null;
+  owner: Owner;
 }) {
+  const { data: existing, error: readError } = await db()
+    .from("accounts")
+    .select("owner")
+    .eq("ig_user_id", input.profile.igUserId)
+    .maybeSingle<{ owner: Owner }>();
+  if (readError) throw new Error(`Supabase: ${readError.message}`);
+  if (existing && existing.owner !== input.owner) {
+    throw new AccountOwnedElsewhereError(`@${input.profile.username} já está conectada em outro login.`);
+  }
+
   const now = new Date();
   const { error } = await db()
     .from("accounts")
     .upsert(
       {
         ig_user_id: input.profile.igUserId,
+        owner: input.owner,
         ...profileColumns(input.profile),
         ...tokenColumns(input.token, now),
         client_business_id: input.clientBusinessId,
@@ -117,10 +136,13 @@ export async function saveConnectedAccount(input: {
   if (error) throw new Error(`Supabase: ${error.message}`);
 }
 
+/** Contas do dono de quem está usando o painel. */
 export async function listAccounts(): Promise<Account[]> {
+  const owner = await currentOwner();
   const { data, error } = await db()
     .from("accounts")
     .select(PUBLIC_COLUMNS)
+    .eq("owner", owner)
     .order("connected_at", { ascending: true })
     .returns<AccountRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);

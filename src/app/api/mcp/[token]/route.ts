@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { verifyApiToken } from "@/lib/api-tokens";
 import { mcpHandler } from "@/lib/mcp-server";
+import { runAsOwner } from "@/lib/owner";
 
 export const maxDuration = 60;
 
@@ -14,7 +15,8 @@ async function handle(request: NextRequest, ctx: RouteContext<"/api/mcp/[token]"
   if (!(await verifyApiToken(token))) {
     return NextResponse.json({ error: "Chave inválida ou revogada." }, { status: 401 });
   }
-  return mcpHandler(request);
+  // As chaves do MCP são criadas pelo login principal: o MCP enxerga só as contas dele.
+  return runAsOwner("admin", () => mcpHandler(request));
 }
 
 export { handle as GET, handle as POST, handle as DELETE };

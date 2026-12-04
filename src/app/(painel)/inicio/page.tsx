@@ -46,6 +46,7 @@ async function Content() {
     db()
       .from("accounts")
       .select("username, name, followers_count")
+      .eq("owner", session.owner)
       .neq("status", "expired")
       .order("connected_at", { ascending: true })
       .limit(1)

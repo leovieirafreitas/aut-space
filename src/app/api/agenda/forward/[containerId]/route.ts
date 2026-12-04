@@ -20,7 +20,8 @@ const MAX_PART = 50 * 1024 * 1024;
 export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/forward/[containerId]">) {
   const { containerId } = await ctx.params;
   // Entra quem está logado no painel, ou quem tem o bilhete temporário daquele envio (Claude pelo MCP).
-  const hasSession = Boolean(unsealSession(request.cookies.get(SESSION_COOKIE)?.value));
+  const session = unsealSession(request.cookies.get(SESSION_COOKIE)?.value);
+  const hasSession = Boolean(session);
   const hasTicket = verifyUploadTicket(containerId, request.headers.get("x-upload-ticket"));
   if (!hasSession && !hasTicket) {
     return NextResponse.json({ error: "Sem permissão: sessão expirada ou bilhete de envio inválido." }, { status: 401 });
@@ -51,6 +52,7 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
   const { data: account } = await db()
     .from("accounts")
     .select("access_token_enc")
+    .eq("owner", session?.owner ?? "admin") // o bilhete do MCP é do login principal
     .neq("status", "expired")
     .order("connected_at", { ascending: true })
     .limit(1)

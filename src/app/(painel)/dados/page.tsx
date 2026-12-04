@@ -9,6 +9,7 @@ import { PageHeader } from "@/components/page-header";
 import { requireSession } from "@/lib/auth";
 import { applyAccountTimeZone } from "@/lib/timezone";
 import { formatDateTime } from "@/lib/format";
+import { currentOwner } from "@/lib/owner";
 import { getStoredDashboard, refreshDashboards, type AccountTotals, type Period, type PostStats } from "@/lib/insights";
 import { DailyBars } from "./charts";
 import { RefreshButton } from "./refresh-button";
@@ -87,9 +88,11 @@ async function Content({ searchParams }: { searchParams: PageProps<"/dados">["se
 
   const age = data.ageMs;
   if (age > STALE_MS) {
+    // Depois da resposta não dá para ler o cookie: o dono vai junto.
+    const owner = await currentOwner();
     after(async () => {
       try {
-        await refreshDashboards();
+        await refreshDashboards({ owner });
       } catch (err) {
         console.error("[dados] atualização automática:", err instanceof Error ? err.message : err);
       }

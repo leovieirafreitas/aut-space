@@ -1,6 +1,7 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { db } from "./db";
+import { ownedAccountIds } from "./owner";
 import { parseKeywords } from "./matching";
 import type { PostTrigger } from "./publisher";
 import { deleteR2Objects, listR2Objects, presignR2, r2Enabled, r2KeyFromUrl, r2PublicUrl, R2_MAX_BYTES } from "./r2";
@@ -340,6 +341,7 @@ export async function cancelScheduledPost(id: string): Promise<boolean> {
     .from("scheduled_posts")
     .update({ status: "canceled" })
     .eq("id", id)
+    .in("account_id", await ownedAccountIds())
     .eq("status", "scheduled")
     .select("id, media");
   if (error) throw new Error(`Supabase: ${error.message}`);

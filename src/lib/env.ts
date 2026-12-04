@@ -72,6 +72,15 @@ export const env = {
   get adminPasswordHash() {
     return required("ADMIN_PASSWORD_HASH");
   },
+  /**
+   * Login opcional do analista da Meta (análise do app). Ele entra num espaço separado:
+   * só vê as contas que ele mesmo conectar. Sem as duas variáveis, esse login não existe.
+   */
+  get reviewer(): { email: string; passwordHash: string } | null {
+    const email = process.env.REVIEWER_EMAIL?.trim().toLowerCase();
+    const passwordHash = process.env.REVIEWER_PASSWORD_HASH?.trim();
+    return email && passwordHash ? { email, passwordHash } : null;
+  },
   /** @ que podem ser conectados, em minúsculas e sem @. */
   get allowedUsernames(): string[] {
     return (process.env.ALLOWED_IG_USERNAMES ?? "")

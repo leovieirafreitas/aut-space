@@ -8,3 +8,10 @@ export async function requireSession(): Promise<Session> {
   if (!session) redirect("/entrar");
   return session;
 }
+
+/** Só o login principal. O analista da Meta volta para o início (ex.: Integrações, que cria chaves do MCP). */
+export async function requireAdmin(): Promise<Session> {
+  const session = await requireSession();
+  if (session.owner !== "admin") redirect("/inicio");
+  return session;
+}

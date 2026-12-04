@@ -1,5 +1,6 @@
 import "server-only";
 import { db } from "./db";
+import { ownedAccountIds } from "./owner";
 import { getAccountTimeZone, monthStart } from "./timezone";
 
 /* Início: resumo do mês e atividade recente das automações, tudo do nosso banco (abre na hora). */
@@ -34,20 +35,23 @@ type RunRow = {
 export async function loadHome(): Promise<HomeSummary> {
   const since = monthStart(await getAccountTimeZone()).toISOString();
   const head = { count: "exact" as const, head: true };
+  const ids = await ownedAccountIds();
   const [sentRuns, sentFollowups, contacts, flows, runs, gates, followups] = await Promise.all([
-    db().from("automation_runs").select("id", head).eq("dm_status", "sent").gte("updated_at", since),
-    db().from("followups").select("id", head).eq("status", "sent").gte("sent_at", since),
-    db().from("contacts").select("id", head),
-    db().from("automations").select("active").is("archived_at", null).returns<{ active: boolean }[]>(),
+    db().from("automation_runs").select("id", head).in("account_id", ids).eq("dm_status", "sent").gte("updated_at", since),
+    db().from("followups").select("id", head).in("account_id", ids).eq("status", "sent").gte("sent_at", since),
+    db().from("contacts").select("id", head).in("account_id", ids),
+    db().from("automations").select("active").in("account_id", ids).is("archived_at", null).returns<{ active: boolean }[]>(),
     db()
       .from("automation_runs")
       .select("automation_id, commenter_username, dm_status, created_at, updated_at, automations(name)")
+      .in("account_id", ids)
       .order("created_at", { ascending: false })
       .limit(12)
       .returns<RunRow[]>(),
     db()
       .from("follow_gates")
       .select("automation_id, commenter_username, delivered_at, automations(name)")
+      .in("account_id", ids)
       .eq("status", "delivered")
       .order("delivered_at", { ascending: false })
       .limit(6)
@@ -55,6 +59,7 @@ export async function loadHome(): Promise<HomeSummary> {
     db()
       .from("followups")
       .select("automation_id, commenter_username, sent_at, automations(name)")
+      .in("account_id", ids)
       .eq("status", "sent")
       .order("sent_at", { ascending: false })
       .limit(6)

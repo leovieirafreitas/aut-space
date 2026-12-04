@@ -34,7 +34,7 @@ export async function GET(request: NextRequest) {
     // Atualiza também os números da tela Dados, para abrir sempre com os dados do dia.
     let dados: number | string;
     try {
-      dados = await refreshDashboards();
+      dados = await refreshDashboards({ all: true });
     } catch (err) {
       dados = err instanceof Error ? err.message : "falha";
       console.error("[cron] dados:", dados);
