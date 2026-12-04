@@ -115,8 +115,57 @@ type AutomationRow = {
   starts_at: string;
   last_polled_at: string | null;
   created_at?: string;
-  accounts: { id: string; ig_user_id: string; username: string; access_token_enc: string; status: string } | null;
+  accounts: {
+    id: string;
+    ig_user_id: string;
+    username: string;
+    status: string;
+    meta_paused_until?: string | null;
+    meta_pause_level?: number | null;
+  } | null;
 };
+
+/**
+ * Leitura leve dos fluxos (roda a cada 10 s): sem os textos e sem o token. Os textos só são carregados
+ * quando há comentário ou resposta para atender (loadConfigs), e o token só quando vai falar com a Meta.
+ * Antes a lista ia inteira toda rodada e era a maior parte do tráfego de saída do Supabase.
+ */
+const LIGHT_AUTOMATION_COLUMNS =
+  "id, account_id, media_id, template, keywords, starts_at, last_polled_at, created_at, accounts(id, ig_user_id, username, status, meta_paused_until, meta_pause_level)";
+const CONFIG_COLUMNS =
+  "id, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text";
+
+/** Completa os fluxos com os textos (uma consulta para todos que ainda não têm). */
+async function loadConfigs(flows: AutomationRow[]) {
+  const missing = flows.filter((f) => f.dm_text === undefined);
+  if (missing.length === 0) return;
+  const { data, error } = await db()
+    .from("automations")
+    .select(CONFIG_COLUMNS)
+    .in("id", missing.map((f) => f.id))
+    .returns<(Partial<AutomationRow> & { id: string })[]>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  const byId = new Map((data ?? []).map((row) => [row.id, row]));
+  for (const flow of missing) Object.assign(flow, byId.get(flow.id) ?? {});
+}
+
+/** Token da conta (decifrado uma vez por rodada). */
+async function accountToken(tokens: Map<string, string>, accountId: string): Promise<string> {
+  const cached = tokens.get(accountId);
+  if (cached) return cached;
+  const { data, error } = await db()
+    .from("accounts")
+    .select("access_token_enc")
+    .eq("id", accountId)
+    .single<{ access_token_enc: string }>();
+  if (error || !data) throw new Error(`Supabase: ${error?.message ?? "conta não encontrada"}`);
+  const token = decryptSecret(data.access_token_enc);
+  tokens.set(accountId, token);
+  return token;
+}
+
+/** Rodada de faxina (uma por minuto): recuperar envios interrompidos e encerrar portões velhos. */
+export const isHousekeepingRound = () => Math.floor(Date.now() / ROUND_MS) % 6 === 0;
 
 export type EngineReport = {
   startedAt: string;
@@ -187,6 +236,15 @@ async function loadMetaPause() {
   metaPauseLevel = Math.max(metaPauseLevel, data.meta_pause_level ?? 0);
 }
 
+/** Aplica a pausa lida junto com os fluxos (accounts.meta_paused_until / meta_pause_level). */
+function applyMetaPause(accounts: (AutomationRow["accounts"])[]) {
+  for (const account of accounts) {
+    if (!account || account.status === "expired") continue;
+    if (account.meta_paused_until) metaPausedUntil = Math.max(metaPausedUntil, new Date(account.meta_paused_until).getTime());
+    metaPauseLevel = Math.max(metaPauseLevel, account.meta_pause_level ?? 0);
+  }
+}
+
 /** Uma rodada inteira sem bloqueio depois de uma pausa: volta o nível ao zero. */
 async function clearMetaPauseLevel() {
   if (metaPauseLevel === 0 || Date.now() < metaPausedUntil) return;
@@ -231,29 +289,35 @@ export async function runAutomations(options: { automationId?: string; accountId
     errors: [],
   };
 
-  await loadMetaPause();
-  const startPace = metaPace();
-  if (startPace === "parado") return report;
   /** "Verificar agora" de um fluxo (ou de uma conta): ignora o ritmo (mas nunca o bloqueio da Meta). */
   const manual = Boolean(options.automationId || options.accountId);
 
-  // Comentários que ficaram "em andamento" (o envio foi interrompido no meio): voltam para a fila.
-  try {
-    await recoverStalePending();
-  } catch (err) {
-    report.errors.push({ automationId: "recuperacao", error: errorMessage(err) });
-  }
-
-  let query = db()
-    .from("automations")
-    .select(
-      "id, account_id, media_id, template, keywords, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text, starts_at, last_polled_at, created_at, accounts(id, ig_user_id, username, access_token_enc, status)",
-    )
-    .eq("active", true);
+  let query = db().from("automations").select(LIGHT_AUTOMATION_COLUMNS).eq("active", true);
   if (options.automationId) query = query.eq("id", options.automationId);
   if (options.accountId) query = query.eq("account_id", options.accountId);
   const { data, error } = await query.returns<AutomationRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
+
+  // A pausa compartilhada vem junto com os fluxos (mesma consulta); sem fluxo ativo, lê à parte.
+  if (data && data.length > 0) applyMetaPause(data.map((a) => a.accounts));
+  else await loadMetaPause();
+  const startPace = metaPace();
+  if (startPace === "parado") return report;
+
+  const housekeeping = manual || isHousekeepingRound();
+  if (housekeeping) {
+    // Comentários que ficaram "em andamento" (o envio foi interrompido no meio): voltam para a fila.
+    try {
+      await recoverStalePending();
+    } catch (err) {
+      report.errors.push({ automationId: "recuperacao", error: errorMessage(err) });
+    }
+    try {
+      await expireOldWaits();
+    } catch (err) {
+      report.errors.push({ automationId: "faxina", error: errorMessage(err) });
+    }
+  }
 
   const tokens = new Map<string, string>();
   // Limite de respostas privadas por conta: consultado uma vez (a consulta fica guardada) e descontado conforme envia.
@@ -310,8 +374,7 @@ export async function runAutomations(options: { automationId?: string; accountId
     }
 
     try {
-      if (!tokens.has(account.id)) tokens.set(account.id, decryptSecret(account.access_token_enc));
-      const token = tokens.get(account.id)!;
+      const token = await accountToken(tokens, account.id);
       if (!dmBudget.has(account.id)) dmBudget.set(account.id, privateReplyBudget(account.id));
 
       const pollStartedAt = preloaded?.readAt ?? new Date();
@@ -322,6 +385,8 @@ export async function runAutomations(options: { automationId?: string; accountId
         .filter((c): c is { comment: InstagramComment; keyword: string } => c.keyword !== null)
         // processa do mais antigo para o mais novo
         .reverse();
+      // Os textos do fluxo só são carregados quando há alguém para atender.
+      if (candidates.length > 0) await loadConfigs([automation]);
 
       let budgetExhausted = false;
       for (const { comment, keyword } of candidates) {
@@ -381,8 +446,7 @@ export async function runAutomations(options: { automationId?: string; accountId
       return [];
     }
 
-    if (!tokens.has(account.id)) tokens.set(account.id, decryptSecret(account.access_token_enc));
-    const token = tokens.get(account.id)!;
+    const token = await accountToken(tokens, account.id);
     const readAt = new Date();
     let recent: Awaited<ReturnType<typeof listRecentCommentsByMedia>> | null = null;
     try {
@@ -772,9 +836,15 @@ type GateRow = {
   checks: number;
   last_checked_at?: string | null;
   created_at: string;
-  automations: FollowupConfig & { dm_text: string; nudge_text: string | null; link_url: string | null; active: boolean } | null;
-  accounts: { ig_user_id: string; access_token_enc: string; status: string } | null;
+  automations: (FollowupConfig & { dm_text: string; nudge_text: string | null; link_url: string | null; active: boolean }) | null;
 };
+
+/** Portões e mensagens seguintes velhos demais são encerrados (rodada de faxina, uma por minuto). */
+async function expireOldWaits() {
+  const cutoff = new Date(Date.now() - GATE_TTL).toISOString();
+  await db().from("follow_gates").update({ status: "expired" }).in("status", ["waiting_reply", "waiting_follow"]).lt("created_at", cutoff);
+  await db().from("followups").update({ status: "expired" }).eq("status", "waiting_reply").lt("created_at", cutoff);
+}
 
 /**
  * Portões abertos: lê as conversas recentes do direct de cada conta, registra quem respondeu
@@ -790,34 +860,47 @@ async function runFollowGates(
 ) {
   const now = Date.now();
 
-  // Portões velhos demais são encerrados.
-  await db()
-    .from("follow_gates")
-    .update({ status: "expired" })
-    .in("status", ["waiting_reply", "waiting_follow"])
-    .lt("created_at", new Date(now - GATE_TTL).toISOString());
-
-  let query = db()
-    .from("follow_gates")
-    .select(
-      "id, automation_id, account_id, comment_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, last_checked_at, created_at, automations(dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
-    )
-    .in("status", ["waiting_reply", "waiting_follow"]);
-  if (automationId) query = query.eq("automation_id", automationId);
-  if (onlyAccountId) query = query.eq("account_id", onlyAccountId);
-  const { data, error } = await query.returns<GateRow[]>();
-  if (error) throw new Error(`Supabase: ${error.message}`);
-
-  const byAccount = new Map<string, GateRow[]>();
-  for (const gate of data ?? []) {
-    if (!gate.accounts || gate.accounts.status === "expired" || !gate.automations?.active) continue;
-    byAccount.set(gate.account_id, [...(byAccount.get(gate.account_id) ?? []), gate]);
+  // Quais contas têm gente no portão (sem baixar a lista de pessoas).
+  let accountIds: string[];
+  if (onlyAccountId) accountIds = [onlyAccountId];
+  else {
+    const { data: ids, error: idsError } = await db().rpc("open_gate_accounts");
+    if (idsError) throw new Error(`Supabase: ${idsError.message}`);
+    accountIds = ((ids ?? []) as unknown[]).map(String);
   }
+  if (accountIds.length === 0) return;
 
-  for (const [accountId, gates] of byAccount) {
-    const account = gates[0].accounts!;
-    if (!tokens.has(accountId)) tokens.set(accountId, decryptSecret(account.access_token_enc));
-    const token = tokens.get(accountId)!;
+  const { data: accountRows, error: accountsError } = await db()
+    .from("accounts")
+    .select("id, ig_user_id, status")
+    .in("id", accountIds)
+    .returns<{ id: string; ig_user_id: string; status: string }[]>();
+  if (accountsError) throw new Error(`Supabase: ${accountsError.message}`);
+
+  // Textos do fluxo, carregados uma vez por fluxo e só quando alguém do portão vai receber mensagem.
+  const configs = new Map<string, Promise<GateRow["automations"]>>();
+  const gateConfig = (id: string) => {
+    if (!configs.has(id)) {
+      configs.set(
+        id,
+        (async () => {
+          const { data: row, error: configError } = await db()
+            .from("automations")
+            .select("dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active")
+            .eq("id", id)
+            .single<NonNullable<GateRow["automations"]>>();
+          if (configError) throw new Error(`Supabase: ${configError.message}`);
+          return row;
+        })(),
+      );
+    }
+    return configs.get(id)!;
+  };
+
+  for (const account of accountRows ?? []) {
+    if (account.status === "expired") continue;
+    const accountId = account.id;
+    const token = await accountToken(tokens, accountId);
 
     // Última mensagem de cada pessoa nas conversas recentes.
     // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
@@ -838,7 +921,28 @@ async function runFollowGates(
       }
     }
 
-    for (const gate of gates) {
+    // Só as pessoas com o que fazer: tocaram em "Já segui" agora, ou tocaram há pouco e ainda estão sendo
+    // conferidas. Quem está parado no portão nem sai do banco.
+    const tappers = [...lastFromPerson.keys()].filter((id) => /^[0-9]+$/.test(id));
+    const recentTap = new Date(now - GATE_CHECK_AFTER_TAP_MS).toISOString();
+    let query = db()
+      .from("follow_gates")
+      .select(
+        "id, automation_id, account_id, comment_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, last_checked_at, created_at, automations!inner(active)",
+      )
+      .eq("account_id", accountId)
+      .in("status", ["waiting_reply", "waiting_follow"])
+      .eq("automations.active", true)
+      .or(
+        tappers.length > 0
+          ? `commenter_id.in.(${tappers.join(",")}),last_user_message_at.gt.${recentTap}`
+          : `last_user_message_at.gt.${recentTap}`,
+      );
+    if (automationId) query = query.eq("automation_id", automationId);
+    const { data: gates, error } = await query.returns<GateRow[]>();
+    if (error) throw new Error(`Supabase: ${error.message}`);
+
+    for (const gate of gates ?? []) {
       // Só mexe em quem tem o que fazer: um "Já segui" novo, ou um recente ainda sendo conferido.
       // Quem está parado não gera nenhuma operação no banco (com centenas de pessoas no portão, isso pesava).
       const seen = lastFromPerson.get(gate.commenter_id);
@@ -863,6 +967,11 @@ async function runFollowGates(
       }
       Object.assign(gate, fresh);
       try {
+        gate.automations = await gateConfig(gate.automation_id);
+        if (!gate.automations?.active) {
+          await db().from("follow_gates").update({ locked_until: null }).eq("id", gate.id);
+          continue;
+        }
         const update: Record<string, unknown> = { locked_until: null };
         let lastMessageId = gate.last_user_message_id;
         let lastMessageAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
@@ -1065,7 +1174,7 @@ type FollowupRow = {
   commenter_username: string | null;
   created_at: string;
   automations: (FollowupConfig & { active: boolean }) | null;
-  accounts: { ig_user_id: string; access_token_enc: string; status: string } | null;
+  accounts: { ig_user_id: string; status: string } | null;
 };
 
 /** Mensagens seguintes pendentes: quando a pessoa toca/responde no direct, manda a mensagem seguinte. */
@@ -1077,16 +1186,10 @@ async function runFollowups(
   cache: DirectCache = new Map(),
 ) {
   const now = Date.now();
-  await db()
-    .from("followups")
-    .update({ status: "expired" })
-    .eq("status", "waiting_reply")
-    .lt("created_at", new Date(now - GATE_TTL).toISOString());
-
   let query = db()
     .from("followups")
     .select(
-      "id, automation_id, account_id, commenter_id, commenter_username, created_at, automations(link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, access_token_enc, status)",
+      "id, automation_id, account_id, commenter_id, commenter_username, created_at, automations(link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, status)",
     )
     .eq("status", "waiting_reply");
   if (automationId) query = query.eq("automation_id", automationId);
@@ -1102,8 +1205,7 @@ async function runFollowups(
 
   for (const [accountId, items] of byAccount) {
     const account = items[0].accounts!;
-    if (!tokens.has(accountId)) tokens.set(accountId, decryptSecret(account.access_token_enc));
-    const token = tokens.get(accountId)!;
+    const token = await accountToken(tokens, accountId);
     // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
     let conversations: ConversationSummary[];
     try {
@@ -1191,8 +1293,8 @@ async function runStoryReplies(
 
   for (const [accountId, flows] of byAccount) {
     const account = flows[0].accounts!;
-    if (!tokens.has(accountId)) tokens.set(accountId, decryptSecret(account.access_token_enc));
-    const token = tokens.get(accountId)!;
+    const token = await accountToken(tokens, accountId);
+    await loadConfigs(flows);
     report.automations += flows.length;
 
     // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.

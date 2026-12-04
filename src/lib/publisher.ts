@@ -84,7 +84,9 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
     .order("scheduled_at", { ascending: true })
     .limit(5);
   if (options.postId) early = early.eq("id", options.postId);
-  const { data: earlyPosts } = await early.returns<PostRow[]>();
+  // Não tem pressa (são posts das próximas horas): olha uma vez por minuto, não a cada 10 s.
+  const lookAhead = Boolean(options.postId) || Math.floor(now.getTime() / 10_000) % 6 === 0;
+  const { data: earlyPosts } = lookAhead ? await early.returns<PostRow[]>() : { data: [] as PostRow[] };
   for (const post of earlyPosts ?? []) {
     if (!post.accounts || post.accounts.status === "expired") continue;
     if (!(await claim(post.id))) continue;
