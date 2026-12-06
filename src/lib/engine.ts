@@ -55,10 +55,16 @@ const MESSAGING_WINDOW = DAY - 5 * 60 * 1000;
 const GATE_TTL = 7 * DAY;
 /** Depois do "Já segui", reconfere em silêncio por este tempo antes de mandar o lembrete. */
 const NUDGE_GRACE_MS = 8_000;
-/** O cron chama o motor a cada 10 s. */
-const ROUND_MS = 10_000;
-/** De quantas em quantas rodadas o direct é lido (30 s, 60 s, 2 min), conforme o medidor da Meta. */
-const DIRECT_EVERY_ROUNDS = { normal: 3, devagar: 6, essencial: 12 } as const;
+/**
+ * O banco (pg_cron + engine_tick) chama o motor 1 vez por minuto, ou a cada 30 s quando há movimento.
+ * Os intervalos abaixo valem por tempo, não por número de chamadas, e têm folga de alguns segundos:
+ * uma chamada que chega 1 s adiantada não pode pular a leitura e dobrar a espera.
+ */
+const SLACK_MS = 10_000;
+/** De quanto em quanto tempo o direct é lido (30 s, 60 s, 2 min), conforme o medidor da Meta. */
+const DIRECT_EVERY_MS = { normal: 30_000, devagar: 60_000, essencial: 2 * 60_000 } as const;
+/** Faxina (envios interrompidos, portões vencidos): no máximo 1 vez por minuto. */
+const HOUSEKEEPING_EVERY_MS = 60_000;
 /** De quanto em quanto tempo os comentários da conta são lidos (uma chamada para todos os posts recentes). */
 const COMMENTS_EVERY_MS = { normal: 60_000, devagar: 2 * 60_000, essencial: 5 * 60_000 } as const;
 /** Post antigo, que não vem na lista dos recentes (ou quando a lista falha): lido sozinho, com esta frequência. */
@@ -164,8 +170,23 @@ async function accountToken(tokens: Map<string, string>, accountId: string): Pro
   return token;
 }
 
-/** Rodada de faxina (uma por minuto): recuperar envios interrompidos e encerrar portões velhos. */
-export const isHousekeepingRound = () => Math.floor(Date.now() / ROUND_MS) % 6 === 0;
+/**
+ * Reserva uma tarefa periódica no banco (engine_state): devolve true se passou o intervalo desde a última vez,
+ * já marcando agora. Atômico: duas chamadas ao mesmo tempo nunca fazem a mesma leitura.
+ */
+async function claimPeriodic(column: "last_direct_at" | "last_housekeeping_at", everyMs: number): Promise<boolean> {
+  const now = new Date();
+  const before = new Date(now.getTime() - Math.max(0, everyMs - SLACK_MS)).toISOString();
+  const { data, error } = await db()
+    .from("engine_state")
+    .update({ [column]: now.toISOString() })
+    .eq("id", 1)
+    .or(`${column}.is.null,${column}.lt.${before}`)
+    .select("id");
+  // Sem a tabela (ou erro no banco): faz a leitura, como antes. Melhor ler a mais do que deixar alguém sem resposta.
+  if (error) return true;
+  return (data ?? []).length > 0;
+}
 
 export type EngineReport = {
   startedAt: string;
@@ -304,7 +325,7 @@ export async function runAutomations(options: { automationId?: string; accountId
   const startPace = metaPace();
   if (startPace === "parado") return report;
 
-  const housekeeping = manual || isHousekeepingRound();
+  const housekeeping = manual || (await claimPeriodic("last_housekeeping_at", HOUSEKEEPING_EVERY_MS));
   if (housekeeping) {
     // Comentários que ficaram "em andamento" (o envio foi interrompido no meio): voltam para a fila.
     try {
@@ -355,8 +376,8 @@ export async function runAutomations(options: { automationId?: string; accountId
       timings[label] = (timings[label] ?? 0) + (Date.now() - start);
     }
   };
-  // Cada leitura do direct é um pedido à Meta: só uma rodada em cada 3 (ou 6, ou 12) lê.
-  const directDue = manual || Math.floor(Date.now() / ROUND_MS) % DIRECT_EVERY_ROUNDS[startPace] === 0;
+  // Cada leitura do direct é um pedido à Meta: no máximo a cada 30 s (60 s ou 2 min se o medidor subir).
+  const directDue = manual || (await claimPeriodic("last_direct_at", DIRECT_EVERY_MS[startPace]));
   if (directDue) await clock("direct", direct);
 
   const skipped = (count = 1) => {
@@ -441,7 +462,7 @@ export async function runAutomations(options: { automationId?: string; accountId
     }
     const account = flows[0].accounts!;
     // A última leitura da conta fica registrada nos próprios fluxos (last_polled_at).
-    if (Date.now() - Math.max(...flows.map(polledAt)) < COMMENTS_EVERY_MS[pace]) {
+    if (Date.now() - Math.max(...flows.map(polledAt)) < COMMENTS_EVERY_MS[pace] - SLACK_MS) {
       skipped(flows.length);
       return [];
     }

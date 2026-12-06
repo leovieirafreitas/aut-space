@@ -7,8 +7,9 @@ import { runPublisher } from "@/lib/publisher";
 export const maxDuration = 60;
 
 /**
- * Roda a Agenda (Fase 2) e os gatilhos (Fase 1). Chamado a cada 10 segundos pelo pg_cron do Supabase,
- * com "Authorization: Bearer <CRON_SECRET>" guardado no Vault.
+ * Roda a Agenda (Fase 2) e os gatilhos (Fase 1). Chamado pelo banco (pg_cron → public.engine_tick):
+ * 1 vez por minuto, ou a cada 30 s quando há movimento (comentário, portão ou post na hora).
+ * Leva "Authorization: Bearer <CRON_SECRET>", guardado no Vault.
  * A Agenda vem primeiro: um post publicado agora já sai com o gatilho ligado.
  */
 export async function GET(request: NextRequest) {
