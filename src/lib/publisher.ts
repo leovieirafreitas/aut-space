@@ -2,7 +2,7 @@ import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
 import { removePreviewFiles } from "./agenda";
-import { createMediaContainer, getContainerStatus, getMedia, publishContainer } from "./instagram";
+import { createMediaContainer, cutText, getContainerStatus, getMedia, publishContainer } from "./instagram";
 
 /*
   Publicador da Agenda (Fase 2). Roda junto com o motor, a cada 10 segundos.
@@ -282,7 +282,7 @@ async function fail(postId: string, message: string) {
 async function attachTrigger(post: PostRow, mediaId: string, permalink: string | null, publishedAt: string) {
   const t = post.trigger!;
   const [first] = post.media;
-  const title = (post.caption ?? "").split("\n")[0].slice(0, 48).trim();
+  const title = cutText((post.caption ?? "").split("\n")[0], 48).trim();
   const { data, error } = await db()
     .from("automations")
     .insert({
@@ -304,6 +304,9 @@ async function attachTrigger(post: PostRow, mediaId: string, permalink: string |
     })
     .select("id")
     .single<{ id: string }>();
-  if (error) return null;
+  if (error) {
+    console.error("[agenda] não deu para ligar o gatilho do post:", error.message);
+    return null;
+  }
   return data?.id ?? null;
 }

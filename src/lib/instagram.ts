@@ -1,6 +1,17 @@
 import "server-only";
 import { env, instagramRedirectUri } from "./env";
 
+/** Corta um texto em até `max` unidades sem partir um emoji no meio (um emoji partido vira texto inválido e é recusado). */
+export function cutText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let out = "";
+  for (const char of text) {
+    if (out.length + char.length > max) break;
+    out += char;
+  }
+  return out;
+}
+
 /*
   Cliente da API do Instagram com login unificado (Instagram API with Unified Login).
   É o modelo da Meta para apps novos: Login do Facebook para Empresas com uma configuração (config_id),
@@ -354,7 +365,7 @@ export async function listRecentCommentsByMedia(
 /** Botões de resposta rápida (a Meta aceita até 13, com até 20 caracteres cada). */
 function quickReplies(titles?: string[]) {
   return titles?.length
-    ? { quick_replies: titles.slice(0, 13).map((title) => ({ content_type: "text", title: title.slice(0, 20), payload: title })) }
+    ? { quick_replies: titles.slice(0, 13).map((title) => ({ content_type: "text", title: cutText(title, 20), payload: title })) }
     : {};
 }
 
@@ -389,8 +400,8 @@ export function buttonTemplate(text: string, links: LinkButton[]) {
       type: "template",
       payload: {
         template_type: "button",
-        text: text.slice(0, 640),
-        buttons: links.slice(0, 3).map((l) => ({ type: "web_url", url: l.url, title: l.title.slice(0, 20) })),
+        text: cutText(text, 640),
+        buttons: links.slice(0, 3).map((l) => ({ type: "web_url", url: l.url, title: cutText(l.title, 20) })),
       },
     },
   };
