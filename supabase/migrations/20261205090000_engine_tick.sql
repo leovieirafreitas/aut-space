@@ -70,3 +70,6 @@ select cron.alter_job(
   job_id := (select jobid from cron.job where jobname = 'aut-space-run-automations'),
   command := 'select public.engine_tick();'
 );
+
+-- O motor (chave de servidor) reserva as leituras nesta tabela; sem isso o PostgREST responde 403.
+grant select, update on table public.engine_state to service_role;
