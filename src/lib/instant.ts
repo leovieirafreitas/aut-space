@@ -28,6 +28,7 @@ import {
 } from "./engine";
 import { getCommentMediaId, getFollowStatus, getPersonUsername } from "./instagram";
 import { inLane, personLane, withSlot } from "./lanes";
+import { findKeyword } from "./matching";
 import { noticeArrived } from "./notified";
 import type { CommentNotice, MessageNotice, Notice } from "./webhook";
 
@@ -58,8 +59,8 @@ const LOOK_AGAIN_MS = [3_000, 3_000, 4_000];
 /** O último toque de cada pessoa. Se ela tocar de novo, só o toque mais novo continua conferindo. */
 const latestTap = new Map<string, string>();
 
-/** Acabaram as mensagens desta hora: até este instante, os comentários vão direto para a fila, sem perguntar nada à Meta. */
-let fullUntil = 0;
+/** Contas sem mensagens nesta hora: até o instante marcado, os comentários vão direto para a fila, sem perguntar nada à Meta. */
+const fullUntil = new Map<string, number>();
 
 /** Foto de um carrossel → o post dela. O aviso traz o ID da foto, e o fluxo guarda o do post. */
 const postOfPhoto = new Map<string, string>();
@@ -139,15 +140,19 @@ async function attendComment(notice: CommentNotice, flows: InstantFlow[], token:
   if (!match) return;
 
   // A Meta pediu para esperar, ou falta pouco para isso: vai para a fila, que é atendida aos poucos.
-  const pace = metaPace();
-  if (pace === "parado" || pace === "essencial" || Date.now() < fullUntil) {
+  const queued = async () => {
+    const pace = metaPace();
+    if (pace !== "parado" && pace !== "essencial" && Date.now() >= (fullUntil.get(notice.igUserId) ?? 0)) return false;
     await enqueue([match], pace === "parado" ? WAITING.meta : WAITING.turn);
-    return;
-  }
+    return true;
+  };
+  if (await queued()) return;
   const outcome = await inLane(personLane(notice.igUserId, notice.fromId), () =>
-    withSlot(() => processComment({ ...match, token, igUserId: notice.igUserId, instant: true })),
+    // Num pico, a Meta pode ter mandado parar enquanto este esperava a vez: confere de novo antes de falar com ela.
+    withSlot(async () => ((await queued()) ? null : processComment({ ...match, token, igUserId: notice.igUserId, instant: true }))),
   );
-  if (outcome === "deferred") fullUntil = Date.now() + 60_000;
+  if (outcome === null) return;
+  if (outcome === "deferred") fullUntil.set(notice.igUserId, Date.now() + 60_000);
   console.log(`[na hora] comentário: ${outcome} em ${seconds(Date.now() - receivedAt)} (o aviso levou ${seconds(receivedAt - notice.at)})`);
 }
 
@@ -158,8 +163,7 @@ async function albumMatch(notice: CommentNotice, matches: (MatchedComment & { fl
   const photoId = notice.mediaIds[0];
   if (!postOfPhoto.has(photoId)) {
     // Sem poder perguntar agora, este comentário fica para a leitura.
-    if (metaPace() === "parado") return undefined;
-    const postId = await withSlot(() => getCommentMediaId(token, notice.commentId));
+    const postId = await withSlot(async () => (metaPace() === "parado" ? null : getCommentMediaId(token, notice.commentId)));
     if (postId) postOfPhoto.set(photoId, postId);
   }
   return albums.find(({ flow }) => flow.media_id === postOfPhoto.get(photoId));
@@ -243,7 +247,8 @@ async function answerMessage(notice: MessageNotice, tapped: boolean, report: Eng
   const token = decryptSecret(account.access_token_enc);
   const createdTime = new Date(notice.at).toISOString();
 
-  if (stories.length > 0) {
+  // Resposta a story sem a palavra de nenhum fluxo: nem pergunta à Meta quem é.
+  if (stories.some((flow) => flow.keywords.length === 0 || findKeyword(notice.text ?? "", flow.keywords))) {
     const fromUsername = await getPersonUsername(token, notice.fromId).catch(() => null);
     const message = { id: notice.messageId, createdTime, fromId: notice.fromId, fromUsername, text: notice.text };
     await attendStoryReply({ message, flows: stories, igUserId: notice.igUserId, token, report });

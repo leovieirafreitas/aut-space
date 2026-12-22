@@ -20,7 +20,10 @@ const key = (igUserId: string, kind: NoticeKind) => `${igUserId} ${kind}`;
 
 /** Chegou um aviso desta conta. */
 export function noticeArrived(igUserId: string, kind: NoticeKind) {
-  lastNotice.set(key(igUserId, kind), Date.now());
+  const id = key(igUserId, kind);
+  // Uma linha por tipo depois de o servidor ligar: a prova de que a Meta está avisando.
+  if (!lastNotice.has(id)) console.log(`[na hora] chegou o primeiro aviso de ${kind === "comment" ? "comentário" : "direct"} da conta ${igUserId}.`);
+  lastNotice.set(id, Date.now());
 }
 
 /** A leitura achou alguém que a Meta deveria ter avisado e não avisou. */

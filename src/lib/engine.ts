@@ -561,6 +561,8 @@ export const matching = (flow: AutomationRow, comments: InstagramComment[]): Mat
  * todos os posts recentes. Post antigo, ou com mais comentários do que a lista traz, é lido sozinho.
  */
 async function readAccount(report: EngineReport, tokens: Map<string, string>, flows: AutomationRow[]) {
+  // A leitura do direct, logo antes, pode ter esbarrado no limite da Meta.
+  if (isPaused()) return;
   const account = flows[0].accounts!;
   const readAt = new Date();
   let recent: Awaited<ReturnType<typeof listRecentCommentsByMedia>> | null = null;
@@ -702,6 +704,8 @@ export async function enqueue(list: MatchedComment[], reason: string): Promise<M
     )
     .select("comment_id")
     .returns<{ comment_id: string }[]>();
+  // De novo, agora que está gravado: uma rodada pode ter olhado a fila no meio da gravação e não ter visto ninguém.
+  someoneWaiting = true;
   if (error) throw new Error(`Supabase: ${error.message}`);
   const added = new Set((data ?? []).map((row) => row.comment_id));
   for (const { comment } of unknown) rememberHandled(comment.id);
@@ -794,10 +798,9 @@ async function attendWaiting(row: WaitingRow, flow: AutomationRow, token: string
     username: row.commenter_username,
     fromId: row.commenter_id,
   };
-  // De antes de o fluxo ser religado: sai da fila, com o portão que abriu, para um comentário novo dela valer.
+  // De antes de o fluxo ser religado: sai da fila. O portão que ele abriu fica, porque o pedido pode ter chegado.
   if (row.commented_at !== null && new Date(row.commented_at).getTime() < new Date(flow.starts_at).getTime()) {
     await db().from("automation_runs").delete().eq("id", row.id).eq("dm_status", "pending").eq("updated_at", row.updated_at);
-    if (isGate(flow.template)) await closeGate(flow, comment);
     return "already";
   }
   const igUserId = flow.accounts!.ig_user_id;
@@ -858,6 +861,16 @@ async function personGate(automationId: string, personId: string): Promise<Perso
     .maybeSingle<PersonGate>();
   if (error) throw new Error(`Supabase: ${error.message}`);
   return data;
+}
+
+/** Este comentário ainda tem registro? Ele só é apagado quando sai da fila porque o fluxo foi religado. */
+async function isRegistered(commentId: string): Promise<boolean> {
+  const { count, error } = await db()
+    .from("automation_runs")
+    .select("id", { count: "exact", head: true })
+    .eq("comment_id", commentId);
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return (count ?? 0) > 0;
 }
 
 /** A pessoa já recebeu o link deste fluxo? */
@@ -1177,8 +1190,8 @@ async function processGateComment(input: ClaimedComment): Promise<Outcome> {
   }
 
   // Já pediu para ela seguir, por outro comentário, e ela ainda não segue: não manda outro pedido (nada de spam).
-  // Se aquele pedido venceu (7 dias), vale pedir de novo.
-  if (gate && !own && gate.status !== "expired" && !follows) {
+  // Vale pedir de novo se aquele pedido venceu (7 dias), ou se saiu da fila sem se saber se chegou (fluxo religado).
+  if (gate && !own && gate.status !== "expired" && !follows && (await isRegistered(gate.comment_id))) {
     await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
     await recordContact(flow, comment, false);
     return "duplicate";
