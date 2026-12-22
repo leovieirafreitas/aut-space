@@ -33,7 +33,7 @@ Dá para gravar um vídeo só e usar em todas as permissões. Mas vídeos separa
 > This data is shown only to the account owner inside the Aut Space dashboard: the profile appears on the "Accounts" page, and the media list is used so the owner can pick which post or Reel an automation applies to. We do not show this data to anyone else and we do not sell or share it.
 
 **Roteiro do vídeo:**
-1. Abra aut-space.vercel.app e entre no painel.
+1. Abra sistems-aut-space.rumjhv.easypanel.host e entre no painel.
 2. Vá em **Contas** e clique em **Conectar Instagram**. Mostre a tela de login da Meta e as permissões sendo aceitas.
 3. De volta ao Aut Space, mostre o card da conta com foto, @usuário e seguidores.
 4. Vá em **Modelos**, escolha "Mandar um link" e mostre a lista de posts e Reels da conta para escolher.
@@ -127,9 +127,9 @@ Respostas sugeridas para o questionário. Confira cada uma: o que você declara 
 
 | Pergunta | Resposta sugerida |
 |---|---|
-| Você tem operadores de dados ou prestadores de serviço com acesso aos Dados da Plataforma? | **Sim.** Supabase (banco de dados), Vercel (hospedagem) e Cloudflare (armazenamento temporário de vídeos para publicação). |
+| Você tem operadores de dados ou prestadores de serviço com acesso aos Dados da Plataforma? | **Sim.** Supabase (banco de dados), o provedor do servidor onde o app roda (hospedagem) e Cloudflare (armazenamento temporário de vídeos para publicação). |
 | Quem é a entidade responsável pelos dados? | A empresa do portfólio **Leonardo Jobs**, a mesma da verificação, com o mesmo nome e CNPJ. |
-| Em quais países os dados são tratados? | Estados Unidos (servidores da Vercel, Supabase e Cloudflare) e Brasil (empresa). Confirme a região do projeto no painel da Supabase. |
+| Em quais países os dados são tratados? | Estados Unidos (Supabase e Cloudflare), Brasil (empresa) e o país do servidor onde o app roda. Confirme a região no painel da Supabase e no provedor do servidor. |
 | Nos últimos 12 meses, você recebeu pedidos de autoridades públicas por dados de usuários? | **Não** (se for verdade). |
 | Quais políticas você tem para pedidos de autoridades públicas? | Marque as que se aplicam. A resposta honesta mais comum para uma empresa pequena: "revisão da legalidade do pedido" e "divulgação mínima necessária". |
 
@@ -137,9 +137,9 @@ Respostas sugeridas para o questionário. Confira cada uma: o que você declara 
 
 ## Instruções para o analista (colar)
 
-> Aut Space is a web app: https://aut-space.vercel.app
+> Aut Space is a web app: https://sistems-aut-space.rumjhv.easypanel.host
 >
-> 1. Open https://aut-space.vercel.app/entrar and log in with:
+> 1. Open https://sistems-aut-space.rumjhv.easypanel.host/entrar and log in with:
 >    Email: analista@aut-space.app
 >    Password: [senha em .env.analista-meta, colar só no formulário da Meta]
 > 2. Go to "Contas" (Accounts) and click "Conectar Instagram". Log in with an Instagram professional account and grant the permissions.
@@ -154,9 +154,11 @@ Respostas sugeridas para o questionário. Confira cada uma: o que você declara 
 
 ## Depois da aprovação
 
-1. **Publicar o app:** painel do app > Publicar > colocar em modo Live.
-2. **Ativar os webhooks:** eu configuro no Aut Space e no painel da Meta. A mensagem passa a chegar em 1 a 2 segundos e o sistema para de consultar a Meta toda hora.
-3. **Contas de clientes:** a conta da sua esposa e de clientes pode ser conectada sem precisar de função no app.
+O pedido foi aprovado em 22 de dezembro de 2026, com as 6 permissões.
+
+1. **Publicar o app:** painel do app > Publicar. Sem isso a Meta não manda os avisos de verdade.
+2. **Avisos na hora (webhooks):** a Meta avisa cada comentário e cada direct, e a mensagem sai em segundos. A leitura continua como rede de segurança. Como ligar: README, seção 6.
+3. **Contas de clientes:** com o app publicado, podem ser conectadas sem função no app. Antes, o @ precisa entrar em `ALLOWED_IG_USERNAMES`.
 
 ## Pedidos futuros
 

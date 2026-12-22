@@ -5,7 +5,7 @@ import { removePreviewFiles } from "./agenda";
 import { createMediaContainer, cutText, getContainerStatus, getMedia, publishContainer } from "./instagram";
 
 /*
-  Publicador da Agenda (Fase 2). Roda junto com o motor, a cada 10 segundos.
+  Publicador da Agenda (Fase 2). Roda junto com o motor: uma vez por minuto, ou a cada 30 s quando há post na hora.
   A Meta publica em duas etapas:
   1. cria um "container" a partir da URL pública da mídia (carrossel: um container por item e depois o do carrossel);
   2. quando o container fica FINISHED (vídeo leva de segundos a minutos), publica com /media_publish.
@@ -56,37 +56,26 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
   const report: PublisherReport = { due: 0, containers: 0, published: 0, waiting: 0, failed: 0, errors: [] };
   const now = new Date();
 
+  // Os que já estão na hora e, dos próximos, só os que ainda não foram enviados para a Meta.
   let query = db()
     .from("scheduled_posts")
     .select(
       "id, account_id, kind, caption, media, share_to_feed, scheduled_at, status, children_ids, container_id, attempts, trigger, updated_at, accounts(ig_user_id, access_token_enc, status)",
     )
     .in("status", ["scheduled", "publishing"])
-    .lte("scheduled_at", now.toISOString())
+    .lte("scheduled_at", new Date(now.getTime() + PREPARE_AHEAD).toISOString())
+    .or(`scheduled_at.lte.${now.toISOString()},and(status.eq.scheduled,container_id.is.null,children_ids.is.null)`)
     .order("scheduled_at", { ascending: true })
-    .limit(10);
+    .limit(15);
   if (options.postId) query = query.eq("id", options.postId);
   const { data, error } = await query.returns<PostRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
+  const isDue = (post: PostRow) => new Date(post.scheduled_at) <= now;
 
-  // Adiantados: posts das próximas 20 h que ainda não foram enviados para a Meta. Ela baixa e processa
-  // a mídia agora (o container vale 24 h), então o post sai na hora exata e não depende mais do link.
-  let early = db()
-    .from("scheduled_posts")
-    .select(
-      "id, account_id, kind, caption, media, share_to_feed, scheduled_at, status, children_ids, container_id, attempts, trigger, updated_at, accounts(ig_user_id, access_token_enc, status)",
-    )
-    .eq("status", "scheduled")
-    .gt("scheduled_at", now.toISOString())
-    .lte("scheduled_at", new Date(now.getTime() + PREPARE_AHEAD).toISOString())
-    .is("container_id", null)
-    .is("children_ids", null)
-    .order("scheduled_at", { ascending: true })
-    .limit(5);
-  if (options.postId) early = early.eq("id", options.postId);
-  // O motor agora é chamado no máximo a cada 30 s: olha os posts das próximas horas em toda chamada.
-  const { data: earlyPosts } = await early.returns<PostRow[]>();
-  for (const post of earlyPosts ?? []) {
+  // Adiantados: posts das próximas 20 h. A Meta baixa e processa a mídia agora (o container vale 24 h), então o post
+  // sai na hora exata e não depende mais do link.
+  const earlyPosts = (data ?? []).filter((post) => !isDue(post)).slice(0, 5);
+  for (const post of earlyPosts) {
     if (!post.accounts || post.accounts.status === "expired") continue;
     if (!(await claim(post.id))) continue;
     try {
@@ -99,7 +88,7 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
     }
   }
 
-  for (const post of data ?? []) {
+  for (const post of (data ?? []).filter(isDue).slice(0, 10)) {
     if (!post.accounts || post.accounts.status === "expired") continue;
     if (!(await claim(post.id))) continue;
     report.due++;

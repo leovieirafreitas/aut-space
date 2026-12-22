@@ -273,8 +273,8 @@ export function FlowForm({ template, account, media, edit }: Props) {
               required
             />
             <p className="mt-2 text-sm text-fg-3">
-              Enquanto a conversa estiver aberta (24h depois da última mensagem da pessoa), o Aut Space confere a cada
-              minuto e manda o link sozinho assim que ela seguir.
+              Quando a pessoa toca em “Já segui”, o Aut Space confere na hora e continua conferindo por 15 minutos: assim
+              que ela seguir, o link vai sozinho. Se ela seguir só mais tarde, é tocar no botão de novo.
             </p>
           </Step>
         )}

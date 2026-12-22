@@ -90,7 +90,6 @@ export async function runNowAction(formData: FormData) {
       novos: String(report.matched),
       enviados: String(report.sent + report.gateDelivered),
       falhas: String(report.failed + report.errors.length),
-      ...(report.skippedLocked > 0 ? { ocupado: "1" } : {}),
     }).toString();
   } catch {
     query = "verificado=erro";

@@ -16,7 +16,7 @@ const MAX_GLOBAL = 30;
 
 async function ipHash(): Promise<string> {
   const h = await headers();
-  // Na Vercel, x-real-ip é preenchido pela plataforma (o cliente não consegue forjar).
+  // Quem preenche x-real-ip é o proxy na frente do servidor (Traefik), que por padrão descarta o que o visitante mandar.
   const ip = h.get("x-real-ip") ?? h.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "desconhecido";
   return sign(`ip:${ip}`).slice(0, 32);
 }

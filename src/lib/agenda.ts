@@ -284,7 +284,9 @@ export async function removePreviewFiles(media: unknown) {
  * (envios abandonados, posts que falharam, sobras). Capas de posts do histórico são mantidas.
  */
 export async function cleanupStorage(maxAgeMs = 24 * 60 * 60 * 1000): Promise<number> {
-  const { data: posts } = await db().from("scheduled_posts").select("status, media").returns<{ status: string; media: unknown }[]>();
+  const { data: posts, error } = await db().from("scheduled_posts").select("status, media").returns<{ status: string; media: unknown }[]>();
+  // Sem a lista dos posts não dá para saber o que ainda vai sair: não apaga nada.
+  if (error || !posts) throw new Error(`Supabase: ${error?.message ?? "sem a lista de posts"}`);
   const keep = new Set<string>();
   for (const post of posts ?? []) {
     const pending = post.status === "scheduled" || post.status === "publishing";

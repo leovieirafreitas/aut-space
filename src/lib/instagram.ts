@@ -51,37 +51,55 @@ export class InstagramApiError extends Error {
 type Json = Record<string, unknown>;
 
 /**
- * Medidor de uso que a Meta manda em cada resposta (cabeçalhos x-app-usage e x-business-use-case-usage):
- * quanto do limite de pedidos já foi gasto (0 a 100%) e, se bloqueou, em quantos minutos libera.
- * O motor lê este valor para desacelerar antes de ser bloqueado.
+ * Medidor que a Meta manda em cada resposta (cabeçalhos x-app-usage e x-business-use-case-usage): quanto do limite
+ * de pedidos já foi gasto (0 a 100%) e, se bloqueou, em quantos minutos libera. São limites separados: ler comentários
+ * e conversas gasta um, conferir quem segue gasta outro. Por isso guarda o último valor de cada um; o motor olha o
+ * pior deles para desacelerar antes de ser bloqueado.
  */
-export type MetaUsage = { pct: number; regainMinutes: number; at: number };
-let metaUsage: MetaUsage = { pct: 0, regainMinutes: 0, at: 0 };
-export const getMetaUsage = (): MetaUsage => metaUsage;
+export type MetaUsage = { pct: number; blockedUntil: number };
+type UsageReading = MetaUsage & { at: number };
+/** Em globalThis: o Next carrega uma cópia deste arquivo para as rotas e outra para as páginas, e o medidor é um só. */
+const store = globalThis as typeof globalThis & { __autSpaceUsage?: Map<string, UsageReading> };
+const usageByLimit = (store.__autSpaceUsage ??= new Map<string, UsageReading>());
+/** Depois disso, o valor já não diz nada: o limite é por hora. */
+const USAGE_TTL_MS = 15 * 60_000;
+
+export function getMetaUsage(): MetaUsage {
+  let pct = 0;
+  let blockedUntil = 0;
+  for (const usage of usageByLimit.values()) {
+    if (Date.now() - usage.at < USAGE_TTL_MS) pct = Math.max(pct, usage.pct);
+    blockedUntil = Math.max(blockedUntil, usage.blockedUntil);
+  }
+  return { pct, blockedUntil };
+}
+
+type UsageHeader = {
+  type?: string;
+  call_count?: number;
+  total_cputime?: number;
+  total_time?: number;
+  estimated_time_to_regain_access?: number;
+};
 
 function trackUsage(res: Response) {
-  let pct = 0;
-  let regain = 0;
+  const save = (limit: string, u: UsageHeader) =>
+    usageByLimit.set(limit, {
+      pct: Math.max(u.call_count ?? 0, u.total_cputime ?? 0, u.total_time ?? 0),
+      blockedUntil: u.estimated_time_to_regain_access ? Date.now() + u.estimated_time_to_regain_access * 60_000 : 0,
+      at: Date.now(),
+    });
   try {
     const app = res.headers.get("x-app-usage");
-    if (app) {
-      const u = JSON.parse(app) as Record<string, number>;
-      pct = Math.max(pct, u.call_count ?? 0, u.total_cputime ?? 0, u.total_time ?? 0);
-    }
-    const buc = res.headers.get("x-business-use-case-usage");
-    if (buc) {
-      for (const list of Object.values(JSON.parse(buc) as Record<string, Record<string, number>[]>)) {
-        for (const u of list) {
-          pct = Math.max(pct, u.call_count ?? 0, u.total_cputime ?? 0, u.total_time ?? 0);
-          regain = Math.max(regain, u.estimated_time_to_regain_access ?? 0);
-        }
+    if (app) save("app", JSON.parse(app) as UsageHeader);
+    const business = res.headers.get("x-business-use-case-usage");
+    if (business) {
+      for (const [id, list] of Object.entries(JSON.parse(business) as Record<string, UsageHeader[]>)) {
+        for (const usage of list) save(`${id} ${usage.type}`, usage);
       }
     }
   } catch {
-    return;
-  }
-  if (res.headers.has("x-app-usage") || res.headers.has("x-business-use-case-usage")) {
-    metaUsage = { pct, regainMinutes: regain, at: Date.now() };
+    // cabeçalho em formato desconhecido: fica o último valor
   }
 }
 
@@ -118,22 +136,36 @@ function graphUrl(path: string, params: Record<string, string> = {}) {
   return url;
 }
 
+/**
+ * Quanto esperar por uma resposta da Meta. Sem limite, uma chamada travada seguraria a fila da pessoa por 5 minutos.
+ * Vale para leituras e mensagens; publicar um post fica de fora, porque pode demorar e não pode ser repetido.
+ */
+const READ_TIMEOUT_MS = 30_000;
+const SEND_TIMEOUT_MS = 30_000;
+
 /** Chamada GET autenticada na Graph API. */
 export async function graphGet(path: string, token: string, params: Record<string, string> = {}): Promise<Json> {
   const res = await fetch(graphUrl(path, params), {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
+    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   });
   return readJson(res, `GET /${path}`);
 }
 
 /** Chamada POST autenticada na Graph API, com corpo JSON. */
-export async function graphPost(path: string, token: string, body: Record<string, unknown>): Promise<Json> {
+export async function graphPost(
+  path: string,
+  token: string,
+  body: Record<string, unknown>,
+  options: { timeoutMs?: number } = {},
+): Promise<Json> {
   const res = await fetch(graphUrl(path), {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
     cache: "no-store",
+    signal: options.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined,
   });
   return readJson(res, `POST /${path}`);
 }
@@ -369,28 +401,6 @@ function quickReplies(titles?: string[]) {
     : {};
 }
 
-/**
- * Resposta privada: manda um direct para quem comentou.
- * Regras da Meta: uma por comentário, até 7 dias depois do comentário, 750 por hora por conta.
- * `buttons` vira resposta rápida; quem chama trata o caso de a Meta não aceitar.
- */
-export async function sendPrivateReply(
-  token: string,
-  igUserId: string,
-  commentId: string,
-  text: string,
-  buttons?: string[],
-) {
-  const json = await graphPost(`${igUserId}/messages`, token, {
-    recipient: { comment_id: commentId },
-    message: { text, ...quickReplies(buttons) },
-  });
-  return {
-    recipientId: json.recipient_id != null ? String(json.recipient_id) : null,
-    messageId: json.message_id != null ? String(json.message_id) : null,
-  };
-}
-
 export type LinkButton = { title: string; url: string };
 
 /** Mensagem com até 3 botões que abrem links (button template da Meta). */
@@ -407,18 +417,24 @@ export function buttonTemplate(text: string, links: LinkButton[]) {
   };
 }
 
-/** Resposta privada com uma mensagem pronta (texto, botões de link…). */
-export async function sendPrivateReplyMessage(
+/**
+ * Resposta privada: manda um direct para quem comentou.
+ * Regras da Meta: uma por comentário, até 7 dias depois do comentário, 750 por hora por conta.
+ * `message` é a mensagem pronta (texto, botões de link…); `buttons` vira resposta rápida.
+ */
+export async function sendPrivateReply(
   token: string,
   igUserId: string,
   commentId: string,
   message: Record<string, unknown>,
   buttons?: string[],
 ) {
-  const json = await graphPost(`${igUserId}/messages`, token, {
-    recipient: { comment_id: commentId },
-    message: { ...message, ...quickReplies(buttons) },
-  });
+  const json = await graphPost(
+    `${igUserId}/messages`,
+    token,
+    { recipient: { comment_id: commentId }, message: { ...message, ...quickReplies(buttons) } },
+    { timeoutMs: SEND_TIMEOUT_MS },
+  );
   return { messageId: json.message_id != null ? String(json.message_id) : null };
 }
 
@@ -436,7 +452,12 @@ export async function sendMessage(
   const message = options.links?.length
     ? { ...buttonTemplate(text, options.links), ...quickReplies(options.buttons) }
     : { text, ...quickReplies(options.buttons) };
-  const json = await graphPost(`${igUserId}/messages`, token, { recipient: { id: recipientId }, message });
+  const json = await graphPost(
+    `${igUserId}/messages`,
+    token,
+    { recipient: { id: recipientId }, message },
+    { timeoutMs: SEND_TIMEOUT_MS },
+  );
   return { messageId: json.message_id != null ? String(json.message_id) : null };
 }
 
@@ -444,6 +465,17 @@ export async function sendMessage(
 export async function getFollowStatus(token: string, igsid: string): Promise<boolean | null> {
   const json = await graphGet(igsid, token, { fields: "is_user_follow_business" });
   return typeof json.is_user_follow_business === "boolean" ? json.is_user_follow_business : null;
+}
+
+/** @ de uma pessoa que já falou com a conta no direct (IGSID). O aviso de mensagem só traz o ID. */
+export async function getPersonUsername(token: string, igsid: string): Promise<string | null> {
+  return str((await graphGet(igsid, token, { fields: "username" })).username);
+}
+
+/** Post de um comentário. Num carrossel, o aviso traz o ID da foto; aqui vem o do carrossel. */
+export async function getCommentMediaId(token: string, commentId: string): Promise<string | null> {
+  const media = (await graphGet(commentId, token, { fields: "media{id}" })).media as Json | undefined;
+  return media?.id != null ? String(media.id) : null;
 }
 
 export type ConversationSummary = {
@@ -462,20 +494,25 @@ export type ConversationSummary = {
   }[];
 };
 
-/** Conversas mais recentes do direct da conta, com os participantes e as últimas mensagens. */
-export async function listRecentConversations(
+/**
+ * Uma página de 25 conversas do direct, da mais nova para a mais antiga, com as últimas mensagens de cada uma.
+ * Uma chamada por página: ler conversa por conversa (GET /{conversa}) estoura o limite de pedidos da Meta em minutos.
+ */
+export async function listConversations(
   token: string,
   igUserId: string,
-  limit = 25,
-  messagesPerConversation = 4,
-): Promise<ConversationSummary[]> {
-  // Uma chamada só. Ler cada conversa separadamente (GET /{conversa}) estoura o limite de pedidos da Meta em minutos.
+  messagesPerConversation: number,
+  after?: string,
+): Promise<{ conversations: ConversationSummary[]; next: string | null }> {
   const json = await graphGet(`${igUserId}/conversations`, token, {
     platform: "instagram",
     fields: `id,updated_time,messages.limit(${messagesPerConversation}){id,created_time,from,message,story}`,
-    limit: String(limit),
+    limit: "25",
+    ...(after ? { after } : {}),
   });
-  return (Array.isArray(json.data) ? (json.data as Json[]) : []).map((c) => {
+  const paging = (json.paging ?? {}) as Json;
+  const cursors = (paging.cursors ?? {}) as Json;
+  const conversations = (Array.isArray(json.data) ? (json.data as Json[]) : []).map((c) => {
     const participants = ((c.participants as Json | undefined)?.data ?? []) as Json[];
     const messages = ((c.messages as Json | undefined)?.data ?? []) as Json[];
     return {
@@ -492,6 +529,7 @@ export async function listRecentConversations(
       })),
     };
   });
+  return { conversations, next: paging.next && typeof cursors.after === "string" ? cursors.after : null };
 }
 
 /** Conversas mais recentes do direct, só com o id e a data da última mensagem (chamada leve). */
@@ -530,8 +568,29 @@ export async function getConversationMessages(token: string, conversationId: str
 
 /** Resposta pública embaixo do comentário. */
 export async function replyToComment(token: string, commentId: string, message: string) {
-  const json = await graphPost(`${commentId}/replies`, token, { message });
+  const json = await graphPost(`${commentId}/replies`, token, { message }, { timeoutMs: SEND_TIMEOUT_MS });
   return { id: json.id != null ? String(json.id) : null };
+}
+
+/* ---------- Avisos na hora (webhooks) ---------- */
+
+/** O que a Meta avisa na hora: comentário novo e mensagem nova no direct. */
+export const NOTICE_FIELDS = ["comments", "messages"] as const;
+
+/**
+ * Liga os avisos na hora de uma conta (se ainda não estiverem ligados). Precisa ser feito em cada conta conectada,
+ * e de novo se a Meta desligar: ela desliga os do direct quando o servidor fica cerca de 1 hora sem responder.
+ * Devolve true quando precisou ligar.
+ */
+export async function turnOnNotices(token: string, igUserId: string): Promise<boolean> {
+  const json = await graphGet(`${igUserId}/subscribed_apps`, token);
+  const apps = Array.isArray(json.data) ? (json.data as Json[]) : [];
+  // A resposta traz só este app (o token é dele). Se vier outro formato, liga de novo: repetir não faz mal.
+  const fields = new Set(apps.flatMap((app) => (Array.isArray(app.subscribed_fields) ? app.subscribed_fields.map(String) : [])));
+  if (NOTICE_FIELDS.every((field) => fields.has(field))) return false;
+  const result = await graphPost(`${igUserId}/subscribed_apps`, token, { subscribed_fields: NOTICE_FIELDS.join(",") });
+  if (result.success !== true) throw new InstagramApiError("Avisos na hora: a Meta não confirmou.", 200);
+  return true;
 }
 
 /* ---------- Publicação (Fase 2) ---------- */

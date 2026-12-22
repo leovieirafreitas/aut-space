@@ -17,4 +17,6 @@ COPY --from=build /app/.next ./.next
 COPY --from=build /app/public ./public
 COPY --from=build /app/next.config.ts ./
 EXPOSE 80
-CMD ["npx", "next", "start"]
+# Direto pelo node, sem npx no meio: ao trocar de versão, o servidor recebe o aviso para desligar e termina de atender
+# quem está na fila. O keep-alive fica acima dos 90 s do proxy (Traefik), para ele não usar uma conexão já fechada.
+CMD ["node", "node_modules/next/dist/bin/next", "start", "--keepAliveTimeout", "95000"]

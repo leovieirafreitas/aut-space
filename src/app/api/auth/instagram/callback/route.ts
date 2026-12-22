@@ -1,4 +1,4 @@
-import { NextResponse, type NextRequest } from "next/server";
+import { NextResponse, after, type NextRequest } from "next/server";
 import { env } from "@/lib/env";
 import { safeEqual } from "@/lib/crypto";
 import {
@@ -10,6 +10,7 @@ import {
   InstagramApiError,
 } from "@/lib/instagram";
 import { AccountOwnedElsewhereError, saveConnectedAccount } from "@/lib/accounts";
+import { ensureNotices } from "@/lib/maintenance";
 import { OAUTH_STATE_COOKIE, SESSION_COOKIE, unsealSession } from "@/lib/session";
 
 /**
@@ -88,6 +89,10 @@ export async function GET(request: NextRequest) {
     } catch (err) {
       return fail(err instanceof AccountOwnedElsewhereError ? "outro_login" : "banco", err);
     }
+    // Pede à Meta para avisar na hora os comentários e directs destas contas.
+    after(async () => {
+      for (const profile of permitted) await ensureNotices(profile.username, profile.igUserId, accessToken);
+    });
 
     const response = NextResponse.redirect(new URL(`/contas?conectada=${permitted.length}`, request.url));
     response.cookies.delete({ name: OAUTH_STATE_COOKIE, path: "/api/auth/instagram" });

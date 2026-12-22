@@ -169,7 +169,8 @@ export const mcpHandler = createMcpHandler(
             comentario: r.commentText,
             quando: r.commentedAt,
             direct: r.dmStatus,
-            erro: r.dmError,
+            erro: r.dmStatus === "pending" ? null : r.dmError,
+            espera: r.dmStatus === "pending" ? r.dmError : null,
             resposta_publica: r.replyStatus,
           })),
         });

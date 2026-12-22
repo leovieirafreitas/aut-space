@@ -2,39 +2,45 @@ import "server-only";
 import { db } from "./db";
 import { decryptSecret } from "./crypto";
 import {
+  InstagramApiError,
   getMetaUsage,
   getFollowStatus,
   listComments,
   listRecentCommentsByMedia,
-  listRecentConversations,
+  listConversations,
   replyToComment,
   sendMessage,
   sendPrivateReply,
-  sendPrivateReplyMessage,
   buttonTemplate,
   type ConversationSummary,
   type InstagramComment,
   type LinkButton,
 } from "./instagram";
+import { inLane, laneBusy, personLane } from "./lanes";
 import { findKeyword, normalize, renderTemplate } from "./matching";
+import { isNotified, noticeMissed, type NoticeKind } from "./notified";
 
 /*
-  Motor dos gatilhos (Fase 1). É chamado a cada 10 segundos (pg_cron → /api/cron/run-automations), mas só fala
-  com a Meta dentro de um orçamento: ela limita os pedidos por hora do aplicativo, e estourar bloqueia tudo.
-  - direct: lido a cada 30 s (60 s ou 2 min quando o medidor da Meta sobe);
-  - comentários: UMA chamada por minuto traz os comentários novos de todos os posts recentes da conta.
-  Em cada leitura:
-  1. pega os gatilhos ativos e trava os que têm comentário novo, para não rodar em dobro;
-  2. separa os comentários novos de cada post (do mais novo para o mais velho, até onde já tinha lido);
-  3. para cada comentário que bate com uma palavra-chave: "reserva" o comentário no banco
-     (comment_id é único, então nunca processa duas vezes), manda o direct e a resposta pública;
-  4. registra o contato.
+  Motor dos gatilhos (Fase 1). Dois caminhos usam as mesmas regras, que ficam todas aqui:
+  - o aviso na hora (instant.ts): a Meta avisa cada comentário e cada direct, e a pessoa é atendida em segundos;
+  - a leitura (runAutomations): a rede de segurança, para o que a Meta não avisou ou atrasou. O banco chama de minuto
+    em minuto (pg_cron → /api/cron/run-automations), e cada rodada só faz o que estiver na hora.
+
+  A Meta limita os pedidos por hora do aplicativo, e estourar bloqueia tudo. Por isso a leitura pergunta pouco:
+  - com os avisos chegando, o direct e os comentários são lidos a cada 5 min, só para conferir;
+  - sem os avisos, o direct a cada 30 s e os comentários a cada 1 min (menos, quando o medidor da Meta sobe);
+  - UMA chamada traz os comentários novos de todos os posts recentes da conta.
+
+  Cada comentário com a palavra-chave tem um registro só no banco (comment_id é único), que é também a reserva dele:
+  nunca é atendido duas vezes. Recebe o direct e a resposta pública, e a pessoa entra nos contatos. O que a leitura
+  acha, e quem não pode ser atendido na hora (limite por hora, pausa pedida pela Meta, falha passageira), espera na
+  fila: o próprio registro, com o motivo da espera. Ela é atendida a cada rodada, por ordem de chegada.
 
   Portão de seguidor (modelos follow_gate e gift_followers):
   - no comentário, confere se a pessoa segue a conta: segue → manda o link; não segue → manda o pedido
     para seguir e responder no direct, e abre um "portão" para ela;
   - a cada leitura do direct, olha as conversas: quem respondeu abre 24h de conversa (regra da Meta).
-    Nessa janela, confere se já segue e manda o link assim que seguir. A cada resposta sem seguir, um lembrete.
+    Nessa janela, confere se já segue e manda o link assim que seguir. Tocou sem seguir: um lembrete, e só um.
 */
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -42,31 +48,32 @@ const DAY = 24 * 60 * 60 * 1000;
 const PRIVATE_REPLY_WINDOW = 7 * DAY;
 /** A Meta aceita 750 respostas privadas por hora por conta: usamos no máximo 700 na última hora. */
 const MAX_PRIVATE_REPLIES_PER_HOUR = 700;
-/** Teto por rodada, para cada rodada de 10 s terminar rápido. */
-const MAX_DMS_PER_ACCOUNT_PER_RUN = 20;
+/** Teto por rodada, para cada rodada terminar rápido. */
+const MAX_DMS_PER_ACCOUNT_PER_RUN = 40;
 /** Releitura de segurança: volta 15 minutos antes da última leitura. */
 const OVERLAP_MS = 15 * 60 * 1000;
-/** No máximo 4 páginas (200 comentários) por gatilho a cada execução. */
-const MAX_PAGES = 4;
-const LOCK_MS = 55 * 1000;
+/** Lendo um post sozinho: no máximo 40 páginas (2.000 comentários novos) de uma vez. */
+const MAX_PAGES = 40;
 /** Janela de conversa da Meta depois da última mensagem da pessoa (com 5 min de folga). */
 const MESSAGING_WINDOW = DAY - 5 * 60 * 1000;
 /** Portão aberto há mais de 7 dias sem seguir é encerrado. */
 const GATE_TTL = 7 * DAY;
 /** Depois do "Já segui", reconfere em silêncio por este tempo antes de mandar o lembrete. */
 const NUDGE_GRACE_MS = 8_000;
+/** Trava de uma pessoa enquanto é atendida: maior que o tempo limite dos envios à Meta (SEND_TIMEOUT_MS, 2 tentativas). */
+const PERSON_LOCK_MS = 75_000;
 /**
  * O banco (pg_cron + engine_tick) chama o motor 1 vez por minuto, ou a cada 30 s quando há movimento.
  * Os intervalos abaixo valem por tempo, não por número de chamadas, e têm folga de alguns segundos:
  * uma chamada que chega 1 s adiantada não pode pular a leitura e dobrar a espera.
  */
 const SLACK_MS = 10_000;
-/** De quanto em quanto tempo o direct é lido (30 s, 60 s, 2 min), conforme o medidor da Meta. */
+/** De quanto em quanto tempo o direct é lido, conforme o medidor da Meta. */
 const DIRECT_EVERY_MS = { normal: 30_000, devagar: 60_000, essencial: 2 * 60_000 } as const;
-/** Faxina (envios interrompidos, portões vencidos): no máximo 1 vez por minuto. */
-const HOUSEKEEPING_EVERY_MS = 60_000;
 /** De quanto em quanto tempo os comentários da conta são lidos (uma chamada para todos os posts recentes). */
 const COMMENTS_EVERY_MS = { normal: 60_000, devagar: 2 * 60_000, essencial: 5 * 60_000 } as const;
+/** Os dois, quando a Meta está avisando na hora: a leitura é só uma conferência. */
+const NOTIFIED_EVERY_MS = 5 * 60_000;
 /** Post antigo, que não vem na lista dos recentes (ou quando a lista falha): lido sozinho, com esta frequência. */
 const OLD_POST_EVERY_MS = { normal: 30 * 60_000, devagar: 60 * 60_000, essencial: 2 * 60 * 60_000 } as const;
 /** Depois do "Já segui": confere se seguiu a cada leitura do direct por 2 min; depois, a cada 2 min. */
@@ -78,32 +85,68 @@ const GATE_TEMPLATES = new Set(["follow_gate", "gift_followers"]);
 export const GATE_BUTTON = "Já segui ✅";
 const GATE_BUTTON_FALLBACK = '\n\nDepois de seguir, me responde "Já segui" aqui 👇';
 const isGate = (template: string) => GATE_TEMPLATES.has(template);
-const STORY_TEMPLATE = "story_reply";
-/** Quantos fluxos de comentário são lidos ao mesmo tempo. */
-const FLOW_CONCURRENCY = 8;
+export const STORY_TEMPLATE = "story_reply";
+/** Quantas pessoas da fila são atendidas (ou posts lidos) ao mesmo tempo. */
+const AT_ONCE = 8;
 /** Só o toque em "Já segui" (ou a pessoa escrevendo "segui") faz o sistema responder no portão. */
-const isGateTap = (text: string | null) => text != null && normalize(text).includes("segui");
+export const isGateTap = (text: string | null) => text != null && normalize(text).includes("segui");
 /** Depois do último "Já segui", confere se a pessoa seguiu por até 15 min (só leitura, nenhuma mensagem). */
 const GATE_CHECK_AFTER_TAP_MS = 15 * 60 * 1000;
 
-/** Conversas recentes do direct, lidas uma vez por conta em cada rodada e divididas entre story, portão e mensagem seguinte. */
-type DirectCache = Map<string, Promise<ConversationSummary[]>>;
+/** Conversas do direct, lidas uma vez por conta em cada rodada e divididas entre story, portão e mensagem seguinte. */
+type DirectCache = {
+  readings: Map<string, Promise<ConversationSummary[]>>;
+  /** Contas em que a leitura parou no meio. */
+  incomplete: Set<string>;
+};
 
-/**
- * Lê o direct da conta: as 25 conversas mais recentes, com as últimas mensagens, em UMA chamada.
- * Quem responde um story ou toca em "Já segui" sobe para o topo da lista, então aparece aqui.
- * Não ler conversa por conversa: a Meta bloqueia o aplicativo por excesso de pedidos (erro #4).
- */
+/** Até quando o direct de cada conta já foi lido e atendido. Ao ligar, vale a última leitura dos comentários. */
+const directSeen = new Map<string, number>();
+/** A leitura do direct volta 5 min além do ponto em que a última parou. */
+const DIRECT_OVERLAP_MS = 5 * 60 * 1000;
+/** No máximo 250 conversas por leitura. */
+const MAX_DIRECT_PAGES = 10;
+
 function recentDirect(cache: DirectCache, token: string, igUserId: string, accountId: string): Promise<ConversationSummary[]> {
-  let pending = cache.get(accountId);
-  if (!pending) {
-    pending = listRecentConversations(token, igUserId, 25, 4);
-    cache.set(accountId, pending);
+  let reading = cache.readings.get(accountId);
+  if (!reading) {
+    reading = readConversations(cache, token, igUserId, accountId);
+    cache.readings.set(accountId, reading);
   }
-  return pending;
+  return reading;
 }
 
-type AutomationRow = {
+/**
+ * Lê o direct da conta, da conversa mais nova até onde a última leitura parou. Quem responde um story ou toca em
+ * "Já segui" sobe para o topo da lista: quase sempre basta a primeira página, que é UMA chamada.
+ */
+async function readConversations(cache: DirectCache, token: string, igUserId: string, accountId: string) {
+  const seen = directSeen.get(accountId) ?? 0;
+  const since = Math.max(seen - DIRECT_OVERLAP_MS, Date.now() - MESSAGING_WINDOW);
+  // Faz tempo que não lê: a pessoa pode ter escrito outras mensagens depois do toque.
+  const messages = Date.now() - seen > 2 * 60_000 ? 10 : 4;
+  const conversations: ConversationSummary[] = [];
+  let after: string | undefined;
+  for (let page = 0; page < MAX_DIRECT_PAGES; page++) {
+    try {
+      const result = await listConversations(token, igUserId, messages, after);
+      conversations.push(...result.conversations);
+      const oldest = result.conversations.at(-1)?.updatedTime;
+      if (!result.next || !oldest || new Date(oldest).getTime() < since) return conversations;
+      after = result.next;
+    } catch (err) {
+      cache.incomplete.add(accountId);
+      noteRateLimit(err);
+      if (page === 0) throw err;
+      // Atende quem já veio. A próxima leitura volta até onde esta devia ter chegado.
+      console.error("[gatilhos] a leitura do direct parou no meio:", errorMessage(err));
+      return conversations;
+    }
+  }
+  return conversations;
+}
+
+export type AutomationRow = {
   id: string;
   account_id: string;
   media_id: string;
@@ -132,14 +175,15 @@ type AutomationRow = {
 };
 
 /**
- * Leitura leve dos fluxos (roda a cada 10 s): sem os textos e sem o token. Os textos só são carregados
- * quando há comentário ou resposta para atender (loadConfigs), e o token só quando vai falar com a Meta.
- * Antes a lista ia inteira toda rodada e era a maior parte do tráfego de saída do Supabase.
+ * Leitura leve dos fluxos: sem os textos e sem o token. Os textos só são carregados quando há comentário ou resposta
+ * para atender (loadConfigs), e o token só quando vai falar com a Meta. Mandar tudo sempre era a maior parte do
+ * tráfego de saída do Supabase.
  */
 const LIGHT_AUTOMATION_COLUMNS =
   "id, account_id, media_id, template, keywords, starts_at, last_polled_at, created_at, accounts(id, ig_user_id, username, status, meta_paused_until, meta_pause_level)";
-const CONFIG_COLUMNS =
-  "id, dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text";
+/** Os textos do fluxo. */
+export const TEXT_COLUMNS =
+  "dm_text, link_url, buttons, followup_text, followup_buttons, followup_label, public_reply_text, gate_text, nudge_text";
 
 /** Completa os fluxos com os textos (uma consulta para todos que ainda não têm). */
 async function loadConfigs(flows: AutomationRow[]) {
@@ -147,7 +191,7 @@ async function loadConfigs(flows: AutomationRow[]) {
   if (missing.length === 0) return;
   const { data, error } = await db()
     .from("automations")
-    .select(CONFIG_COLUMNS)
+    .select(`id, ${TEXT_COLUMNS}`)
     .in("id", missing.map((f) => f.id))
     .returns<(Partial<AutomationRow> & { id: string })[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
@@ -170,28 +214,9 @@ async function accountToken(tokens: Map<string, string>, accountId: string): Pro
   return token;
 }
 
-/**
- * Reserva uma tarefa periódica no banco (engine_state): devolve true se passou o intervalo desde a última vez,
- * já marcando agora. Atômico: duas chamadas ao mesmo tempo nunca fazem a mesma leitura.
- */
-async function claimPeriodic(column: "last_direct_at" | "last_housekeeping_at", everyMs: number): Promise<boolean> {
-  const now = new Date();
-  const before = new Date(now.getTime() - Math.max(0, everyMs - SLACK_MS)).toISOString();
-  const { data, error } = await db()
-    .from("engine_state")
-    .update({ [column]: now.toISOString() })
-    .eq("id", 1)
-    .or(`${column}.is.null,${column}.lt.${before}`)
-    .select("id");
-  // Sem a tabela (ou erro no banco): faz a leitura, como antes. Melhor ler a mais do que deixar alguém sem resposta.
-  if (error) return true;
-  return (data ?? []).length > 0;
-}
-
 export type EngineReport = {
   startedAt: string;
   automations: number;
-  skippedLocked: number;
   matched: number;
   sent: number;
   failed: number;
@@ -204,7 +229,7 @@ export type EngineReport = {
   gateNudged: number;
   /** Mensagens seguintes enviadas. */
   followups: number;
-  /** Fluxos que não foram lidos nesta rodada para poupar pedidos à Meta. */
+  /** Posts antigos que não foram lidos nesta rodada para poupar pedidos à Meta. */
   skippedPace?: number;
   /** Medidor da Meta no fim da rodada (% do limite usado). */
   metaUsagePct?: number;
@@ -213,26 +238,110 @@ export type EngineReport = {
   errors: { automationId: string; error: string }[];
 };
 
+export const newReport = (): EngineReport => ({
+  startedAt: new Date().toISOString(),
+  automations: 0,
+  matched: 0,
+  sent: 0,
+  failed: 0,
+  duplicates: 0,
+  gated: 0,
+  gateDelivered: 0,
+  gateNudged: 0,
+  followups: 0,
+  errors: [],
+});
+
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** Enquanto a Meta estiver recusando por excesso de pedidos, o direct espera até este instante. */
+/** A Meta não encontra o post: foi apagado ou arquivado (ou o app perdeu o acesso à conta, e ela responde igual). */
+const postIsGone = (err: unknown) =>
+  err instanceof InstagramApiError && err.code === 100 && (err.subcode === 33 || /does not exist/i.test(err.message));
+
+/**
+ * Fluxos cuja última leitura do post falhou (ex.: post apagado) e quando. Sem isto, a leitura insistiria neles a cada
+ * minuto, porque uma leitura com erro não conta como feita (o comentário que não foi lido não pode ser pulado).
+ */
+const failedReads = new Map<string, { at: number; temporary: boolean }>();
+/** Se a falha foi passageira, o post é lido de novo logo. */
+const READ_AGAIN_MS = 5 * 60_000;
+
+/** A Meta recusou por excesso de pedidos: nada fala com ela até este instante. */
 let metaPausedUntil = 0;
+/** Até quando esperar: vale a recusa dela ou o que o medidor diz, o que for mais tarde. */
+const pausedUntil = () => Math.max(metaPausedUntil, getMetaUsage().blockedUntil);
+const isPaused = () => Date.now() < pausedUntil();
+
 /** A Meta recusou porque o comentário já recebeu resposta privada: a mensagem já foi entregue antes. */
 const alreadyReplied = (err: unknown) =>
   /já tem uma resposta|already (been )?replied|already has a (private )?reply/i.test(errorMessage(err));
 
 /** Nível da pausa (cada novo bloqueio seguido dobra o tempo: 5, 10, 20, 40, 60 min). */
 let metaPauseLevel = 0;
+/** A pausa sendo gravada no banco agora. */
 let pauseSaved: PromiseLike<unknown> | null = null;
 
-/** Erro de limite de pedidos da Meta (#4, #17, #32, #613)? Se for, pausa tudo que fala com a Meta, em todos os servidores. */
-function noteRateLimit(err: unknown): boolean {
-  const limited = /\(#(4|17|32|613)\)|request limit|rate limit/i.test(errorMessage(err));
+/**
+ * Espera a pausa ser gravada, se houve uma. Devolve se houve. Depois esquece: o servidor fica ligado por semanas,
+ * e lembrar dela para sempre impediria o nível de voltar ao zero.
+ */
+export async function pauseWasSaved(): Promise<boolean> {
+  const saving = pauseSaved;
+  if (!saving) return false;
+  await saving;
+  if (pauseSaved === saving) pauseSaved = null;
+  return true;
+}
+
+/** Códigos da Meta para excesso de pedidos: do aplicativo (4, 17, 32, 613) e da conta (80002 Instagram, 80006 direct). */
+const RATE_LIMIT_CODES = new Set([4, 17, 32, 613, 80002, 80006]);
+
+const isRateLimit = (err: unknown) =>
+  (err instanceof InstagramApiError && err.code !== undefined && RATE_LIMIT_CODES.has(err.code)) ||
+  /\(#(4|17|32|613)\)|request limit|rate limit/i.test(errorMessage(err));
+
+/** A Meta não respondeu (rede fora, demorou demais, resposta cortada ou 5xx sem explicação). Não se sabe se o pedido valeu. */
+const noAnswer = (err: unknown) =>
+  !(err instanceof InstagramApiError) || (err.code === undefined && (err.status < 400 || err.status >= 500));
+
+/** O pedido não chegou: a conexão nem abriu, ou a Meta avisou que está fora do ar. Com certeza nada saiu. */
+const neverArrived = (err: unknown) =>
+  (err instanceof InstagramApiError && err.code === undefined && err.status === 503) ||
+  /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)$/.test(
+    String((err as { cause?: { code?: unknown } } | null)?.cause?.code),
+  );
+
+/** A Meta demorou mais do que esperamos: ela ainda pode estar cuidando do pedido. */
+const timedOut = (err: unknown) => err instanceof Error && err.name === "TimeoutError";
+
+/** Falha passageira da Meta: não respondeu, ou respondeu que está com problema (códigos 1 e 2). Vale repetir depois. */
+const isTemporary = (err: unknown) => noAnswer(err) || (err instanceof InstagramApiError && (err.code === 1 || err.code === 2));
+
+/** A Meta não aceita mais o acesso da conta: só resolve conectando de novo. */
+const tokenRefused = (err: unknown) => err instanceof InstagramApiError && err.code === 190;
+
+/**
+ * A Meta respondeu que não aceita ESTA mensagem (botão, formato…): vale tentar uma versão mais simples. O código 1
+ * (erro desconhecido) também pode ser o formato; o código 2 é "tente mais tarde", e insistir só gastaria pedidos.
+ */
+const messageRefused = (err: unknown) =>
+  !noAnswer(err) &&
+  !isRateLimit(err) &&
+  !tokenRefused(err) &&
+  !alreadyReplied(err) &&
+  !refusedForNow(err) &&
+  !(err instanceof InstagramApiError && err.code === 2);
+
+/** Num pico de comentários, a Meta às vezes recusa por um tempo o primeiro direct de quem nunca falou com a conta. */
+const refusedForNow = (err: unknown) => err instanceof InstagramApiError && err.code === 100 && err.subcode === 2534001;
+
+/** Erro de limite de pedidos da Meta? Se for, pausa tudo que fala com a Meta, em todos os servidores. */
+export function noteRateLimit(err: unknown): boolean {
+  const limited = isRateLimit(err);
   if (limited && Date.now() >= metaPausedUntil - 5_000) {
     // A Meta orienta parar de vez: chamar durante o bloqueio só aumenta a conta e prolonga o bloqueio.
     const minutes = Math.min(60, 5 * 2 ** metaPauseLevel);
-    const regain = getMetaUsage().regainMinutes;
-    metaPausedUntil = Date.now() + Math.max(minutes, regain) * 60_000;
+    metaPausedUntil = Math.max(Date.now() + minutes * 60_000, getMetaUsage().blockedUntil);
     metaPauseLevel = Math.min(metaPauseLevel + 1, 5);
     pauseSaved = db()
       .from("accounts")
@@ -243,27 +352,18 @@ function noteRateLimit(err: unknown): boolean {
   return limited;
 }
 
-/** Lê a pausa compartilhada (vale para todos os servidores) antes de falar com a Meta. */
-async function loadMetaPause() {
-  const { data } = await db()
-    .from("accounts")
-    .select("meta_paused_until, meta_pause_level")
-    .neq("status", "expired")
-    .order("meta_paused_until", { ascending: false, nullsFirst: false })
-    .limit(1)
-    .maybeSingle<{ meta_paused_until: string | null; meta_pause_level: number }>();
-  if (!data) return;
-  metaPausedUntil = Math.max(metaPausedUntil, data.meta_paused_until ? new Date(data.meta_paused_until).getTime() : 0);
-  metaPauseLevel = Math.max(metaPauseLevel, data.meta_pause_level ?? 0);
-}
+type PauseColumns = { status: string; meta_paused_until?: string | null; meta_pause_level?: number | null };
 
 /** Aplica a pausa lida junto com os fluxos (accounts.meta_paused_until / meta_pause_level). */
-function applyMetaPause(accounts: (AutomationRow["accounts"])[]) {
+export function applyMetaPause(accounts: (PauseColumns | null)[]) {
+  let level = 0;
   for (const account of accounts) {
     if (!account || account.status === "expired") continue;
     if (account.meta_paused_until) metaPausedUntil = Math.max(metaPausedUntil, new Date(account.meta_paused_until).getTime());
-    metaPauseLevel = Math.max(metaPauseLevel, account.meta_pause_level ?? 0);
+    level = Math.max(level, account.meta_pause_level ?? 0);
   }
+  // O nível é o do banco (a rodada sem bloqueio zera lá), menos enquanto uma pausa daqui ainda está sendo gravada.
+  metaPauseLevel = pauseSaved ? Math.max(metaPauseLevel, level) : level;
 }
 
 /** Uma rodada inteira sem bloqueio depois de uma pausa: volta o nível ao zero. */
@@ -275,322 +375,465 @@ async function clearMetaPauseLevel() {
 
 /**
  * Ritmo conforme o medidor da Meta: quanto do limite de pedidos já foi usado.
- *  - até 50%: normal (direct a cada 30 s, comentários a cada 1 min);
- *  - 50 a 75%: devagar (direct a cada 1 min, comentários a cada 2 min);
- *  - acima de 75%: só o essencial (direct a cada 2 min, comentários a cada 5 min);
+ *  - até 50%: normal;
+ *  - 50 a 75%: devagar;
+ *  - acima de 75%: só o essencial;
  *  - bloqueado: nada até liberar.
  */
-function metaPace(): "normal" | "devagar" | "essencial" | "parado" {
-  if (Date.now() < metaPausedUntil) return "parado";
-  const usage = getMetaUsage();
-  if (Date.now() - usage.at > 15 * 60_000) return "normal";
-  if (usage.regainMinutes > 0) {
-    metaPausedUntil = Date.now() + usage.regainMinutes * 60_000;
-    return "parado";
-  }
-  if (usage.pct >= 75) return "essencial";
-  if (usage.pct >= 50) return "devagar";
+export function metaPace(): "normal" | "devagar" | "essencial" | "parado" {
+  if (isPaused()) return "parado";
+  const { pct } = getMetaUsage();
+  if (pct >= 75) return "essencial";
+  if (pct >= 50) return "devagar";
   return "normal";
 }
 
-/** Roda todos os gatilhos ativos, ou só um (botão "Verificar agora"). */
-export async function runAutomations(options: { automationId?: string; accountId?: string } = {}): Promise<EngineReport> {
-  const report: EngineReport = {
-    startedAt: new Date().toISOString(),
-    automations: 0,
-    skippedLocked: 0,
-    matched: 0,
-    sent: 0,
-    failed: 0,
-    duplicates: 0,
-    gated: 0,
-    gateDelivered: 0,
-    gateNudged: 0,
-    followups: 0,
-    errors: [],
-  };
+/** Contas com fluxo ativo, na última vez que os fluxos foram carregados. */
+type WatchedAccount = { id: string; ig_user_id: string };
+let watched: WatchedAccount[] = [];
+/** Quando o direct e os comentários foram lidos pela última vez. Na memória: ao ligar, o servidor lê tudo. */
+const lastRead = { direct: 0, comments: 0 };
+/** O último "Já segui" que chegou. Enquanto for recente, tem gente sendo conferida. */
+let lastTapAt = Date.now();
+/** Pode ter gente na fila? Ao ligar, o servidor não sabe o que ficou para trás. */
+let someoneWaiting = true;
 
-  /** "Verificar agora" de um fluxo (ou de uma conta): ignora o ritmo (mas nunca o bloqueio da Meta). */
-  const manual = Boolean(options.automationId || options.accountId);
+/** A Meta está avisando na hora em todas as contas? Então a leitura é só uma conferência. */
+const allNotified = (kind: NoticeKind) => watched.length > 0 && watched.every((a) => isNotified(a.ig_user_id, kind));
 
-  let query = db().from("automations").select(LIGHT_AUTOMATION_COLUMNS).eq("active", true);
-  if (options.automationId) query = query.eq("id", options.automationId);
-  if (options.accountId) query = query.eq("account_id", options.accountId);
-  const { data, error } = await query.returns<AutomationRow[]>();
-  if (error) throw new Error(`Supabase: ${error.message}`);
+/**
+ * A leitura achou alguém que nenhum aviso trouxe. Só conta se já deu tempo de o aviso chegar, e se não foi porque
+ * a Meta tinha pedido para esperar.
+ */
+function foundWithoutNotice(igUserId: string, kind: NoticeKind, happenedAt: number) {
+  const now = Date.now();
+  if (now - happenedAt > 60_000 && now - pausedUntil() > OVERLAP_MS) noticeMissed(igUserId, kind);
+}
 
-  // A pausa compartilhada vem junto com os fluxos (mesma consulta); sem fluxo ativo, lê à parte.
-  if (data && data.length > 0) applyMetaPause(data.map((a) => a.accounts));
-  else await loadMetaPause();
-  const startPace = metaPace();
-  if (startPace === "parado") return report;
+/**
+ * Na pausa ninguém confere quem segue, e os 15 min depois do toque podem acabar. Quem tocou há pouco volta a contar
+ * como "ninguém conferiu ainda", para ser conferido assim que a Meta liberar.
+ */
+async function keepRecentTaps() {
+  const recent = GATE_CHECK_AFTER_TAP_MS + 60_000;
+  if (Date.now() - lastTapAt > recent) return;
+  await db()
+    .from("follow_gates")
+    .update({ last_checked_at: null })
+    .in("status", ["waiting_reply", "waiting_follow"])
+    .not("last_checked_at", "is", null)
+    .gt("last_user_message_at", new Date(Date.now() - recent).toISOString());
+}
 
-  const housekeeping = manual || (await claimPeriodic("last_housekeeping_at", HOUSEKEEPING_EVERY_MS));
-  if (housekeeping) {
-    // Comentários que ficaram "em andamento" (o envio foi interrompido no meio): voltam para a fila.
-    try {
-      await recoverStalePending();
-    } catch (err) {
-      report.errors.push({ automationId: "recuperacao", error: errorMessage(err) });
-    }
-    try {
-      await expireOldWaits();
-    } catch (err) {
-      report.errors.push({ automationId: "faxina", error: errorMessage(err) });
-    }
+/** Uma rodada: faz o que estiver na hora em todos os fluxos ativos, ou tudo em um só (botão "Verificar agora"). */
+export async function runAutomations(options: { automationId?: string } = {}): Promise<EngineReport> {
+  const report = newReport();
+  const pace = metaPace();
+  if (pace === "parado") {
+    await keepRecentTaps();
+    return report;
   }
+
+  /** "Verificar agora" ignora o ritmo (mas nunca o bloqueio da Meta). */
+  const manual = options.automationId !== undefined;
+  const due = (last: number, everyMs: number) => manual || Date.now() - last >= everyMs - SLACK_MS;
+  const readDirect = due(lastRead.direct, allNotified("message") ? NOTIFIED_EVERY_MS : DIRECT_EVERY_MS[pace]);
+  const readPosts = due(lastRead.comments, allNotified("comment") ? NOTIFIED_EVERY_MS : COMMENTS_EVERY_MS[pace]);
+  const checkGates = Date.now() - lastTapAt < GATE_CHECK_AFTER_TAP_MS + 60_000;
 
   const tokens = new Map<string, string>();
-  // Limite de respostas privadas por conta: consultado uma vez (a consulta fica guardada) e descontado conforme envia.
-  const dmBudget = new Map<string, Promise<number>>();
-  const dmUsed = new Map<string, number>();
-
-  // 1º o direct, que é onde a pessoa está esperando: resposta a story, "Já segui" e mensagem seguinte.
-  const direct = async () => {
-    if (metaPace() === "parado") return;
-    // As três etapas olham as mesmas conversas: uma leitura só por conta, por rodada.
-    const cache: DirectCache = new Map();
-    try {
-      await runStoryReplies(report, tokens, (data ?? []).filter((a) => a.template === STORY_TEMPLATE), cache);
-    } catch (err) {
-      report.errors.push({ automationId: options.automationId ?? "story", error: errorMessage(err) });
-    }
-    try {
-      await runFollowGates(report, tokens, options.automationId, options.accountId, cache);
-    } catch (err) {
-      report.errors.push({ automationId: options.automationId ?? "portao", error: errorMessage(err) });
-    }
-    try {
-      await runFollowups(report, tokens, options.automationId, options.accountId, cache);
-    } catch (err) {
-      report.errors.push({ automationId: options.automationId ?? "seguinte", error: errorMessage(err) });
-    }
-  };
   const timings: Record<string, number> = {};
   report.timings = timings;
-  const clock = async <T,>(label: string, work: () => Promise<T>): Promise<T> => {
+  /** Uma etapa que falha não impede as outras. Devolve se deu certo. */
+  const step = async (label: string, work: () => Promise<void>) => {
     const start = Date.now();
+    let ok = true;
     try {
-      return await work();
-    } finally {
-      timings[label] = (timings[label] ?? 0) + (Date.now() - start);
-    }
-  };
-  // Cada leitura do direct é um pedido à Meta: no máximo a cada 30 s (60 s ou 2 min se o medidor subir).
-  const directDue = manual || (await claimPeriodic("last_direct_at", DIRECT_EVERY_MS[startPace]));
-  if (directDue) await clock("direct", direct);
-
-  const skipped = (count = 1) => {
-    report.skippedPace = (report.skippedPace ?? 0) + count;
-  };
-
-  // 2º os comentários. `preloaded` são os comentários que já vieram na leitura da conta; sem ele, lê o post.
-  const processFlow = async (automation: AutomationRow, preloaded?: { comments: InstagramComment[]; readAt: Date }) => {
-    const account = automation.accounts;
-    if (!account || account.status === "expired") return;
-
-    if (!(await clock("trava", () => acquireLock(automation.id)))) {
-      report.skippedLocked++;
-      return;
-    }
-
-    try {
-      const token = await accountToken(tokens, account.id);
-      if (!dmBudget.has(account.id)) dmBudget.set(account.id, privateReplyBudget(account.id));
-
-      const pollStartedAt = preloaded?.readAt ?? new Date();
-      const comments = preloaded?.comments ?? (await clock("meta_comentarios", () => fetchNewComments(token, automation)));
-      const candidates = comments
-        .filter((c) => c.fromId !== account.ig_user_id && c.username !== account.username)
-        .map((c) => ({ comment: c, keyword: findKeyword(c.text, automation.keywords) }))
-        .filter((c): c is { comment: InstagramComment; keyword: string } => c.keyword !== null)
-        // processa do mais antigo para o mais novo
-        .reverse();
-      // Os textos do fluxo só são carregados quando há alguém para atender.
-      if (candidates.length > 0) await loadConfigs([automation]);
-
-      let budgetExhausted = false;
-      for (const { comment, keyword } of candidates) {
-        const used = dmUsed.get(account.id) ?? 0;
-        if ((await dmBudget.get(account.id)!) - used <= 0) {
-          budgetExhausted = true;
-          break;
-        }
-        const outcome = await processComment({ token, automation, igUserId: account.ig_user_id, comment, keyword });
-        if (outcome === "already") continue;
-        if (outcome === "deferred") {
-          budgetExhausted = true; // não avança a leitura: tenta de novo quando a Meta liberar
-          break;
-        }
-        report.matched++;
-        if (outcome === "sent" || outcome === "gated") {
-          if (outcome === "sent") report.sent++;
-          else report.gated++;
-          dmUsed.set(account.id, (dmUsed.get(account.id) ?? 0) + 1);
-        } else if (outcome === "duplicate") report.duplicates++;
-        else if (outcome === "failed") report.failed++;
-      }
-
-      // Se parou pelo limite, não avança a leitura: o resto sai na próxima execução.
-      await db()
-        .from("automations")
-        .update({
-          ...(budgetExhausted ? {} : { last_polled_at: pollStartedAt.toISOString() }),
-          last_error: null,
-          locked_until: null,
-        })
-        .eq("id", automation.id);
+      await work();
     } catch (err) {
-      noteRateLimit(err);
-      const message = errorMessage(err);
-      report.errors.push({ automationId: automation.id, error: message });
-      await db().from("automations").update({ last_error: message, locked_until: null }).eq("id", automation.id);
+      ok = false;
+      report.errors.push({ automationId: options.automationId ?? label, error: errorMessage(err) });
     }
+    timings[label] = (timings[label] ?? 0) + (Date.now() - start);
+    return ok;
   };
 
-  const polledAt = (a: AutomationRow) => (a.last_polled_at ? new Date(a.last_polled_at).getTime() : 0);
-
-  /**
-   * Comentários de uma conta: UMA chamada traz os comentários mais novos dos posts recentes, e só os fluxos
-   * com comentário novo que bate com a palavra seguem adiante. Devolve o que ainda precisa ser processado.
-   */
-  const readAccount = async (flows: AutomationRow[]): Promise<(() => Promise<void>)[]> => {
-    const pace = metaPace();
-    if (pace === "parado") {
-      skipped(flows.length);
-      return [];
-    }
-    const account = flows[0].accounts!;
-    // A última leitura da conta fica registrada nos próprios fluxos (last_polled_at).
-    if (Date.now() - Math.max(...flows.map(polledAt)) < COMMENTS_EVERY_MS[pace] - SLACK_MS) {
-      skipped(flows.length);
-      return [];
-    }
-
-    const token = await accountToken(tokens, account.id);
-    const readAt = new Date();
-    let recent: Awaited<ReturnType<typeof listRecentCommentsByMedia>> | null = null;
-    try {
-      recent = await clock("meta_comentarios", () => listRecentCommentsByMedia(token, account.ig_user_id));
-    } catch (err) {
-      report.errors.push({ automationId: `conta ${account.id}`, error: `Comentários: ${errorMessage(err)}` });
-      if (noteRateLimit(err)) return [];
-      // A lista falhou por outro motivo: os fluxos são lidos um a um, devagar (abaixo).
-    }
-
-    const work: (() => Promise<void>)[] = [];
-    const quiet: string[] = [];
-    for (const flow of flows) {
-      const entry = recent?.get(flow.media_id);
-      if (!entry) {
-        // Post antigo (fora da lista dos recentes) ou lista indisponível: lido sozinho, de vez em quando.
-        if (Date.now() - polledAt(flow) >= OLD_POST_EVERY_MS[pace]) work.push(() => processFlow(flow));
-        else skipped();
-        continue;
-      }
-      const cutoff = commentCutoff(flow);
-      const fresh = entry.comments.filter((c) => new Date(c.timestamp).getTime() >= cutoff);
-      if (entry.more && fresh.length > 0 && fresh.length === entry.comments.length) {
-        // Chegaram mais comentários do que a lista traz: lê o post inteiro.
-        work.push(() => processFlow(flow));
-      } else if (fresh.some((c) => findKeyword(c.text, flow.keywords) !== null)) {
-        work.push(() => processFlow(flow, { comments: fresh, readAt }));
-      } else {
-        quiet.push(flow.id);
-      }
-    }
-    // Fluxos sem comentário novo com a palavra: só registra a leitura, numa operação.
-    if (quiet.length > 0) {
-      await db().from("automations").update({ last_polled_at: readAt.toISOString(), last_error: null }).in("id", quiet);
-    }
-    return work;
-  };
-
-  const commentFlows = (data ?? []).filter(
-    (a) => a.template !== STORY_TEMPLATE && a.accounts && a.accounts.status !== "expired",
-  );
-  report.automations += commentFlows.length;
-  const flowsStart = Date.now();
-  const queue: (() => Promise<void>)[] = [];
-  if (manual) {
-    queue.push(...commentFlows.map((flow) => () => processFlow(flow)));
-  } else {
-    const byAccount = new Map<string, AutomationRow[]>();
-    for (const flow of commentFlows) byAccount.set(flow.account_id, [...(byAccount.get(flow.account_id) ?? []), flow]);
-    for (const flows of byAccount.values()) queue.push(...(await readAccount(flows)));
+  if (!readDirect && !readPosts && !someoneWaiting) {
+    // Nada para ler: no máximo reconfere quem tocou em "Já segui" há pouco. Sem ninguém, não consulta nem o banco.
+    if (checkGates) await step("portao", () => runFollowGates(report, tokens, watched, null));
+    return report;
   }
-  const worker = async () => {
-    for (let next = queue.shift(); next; next = queue.shift()) await next();
-  };
-  await Promise.all(Array.from({ length: Math.min(FLOW_CONCURRENCY, queue.length) }, worker));
-  timings.comentarios_total = Date.now() - flowsStart;
+
+  // Marca antes de ler, para outra rodada que comece agora não ler de novo.
+  const before = { ...lastRead };
+  if (!manual && readDirect) lastRead.direct = Date.now();
+  if (!manual && readPosts) lastRead.comments = Date.now();
+
+  let query = db().from("automations").select(LIGHT_AUTOMATION_COLUMNS).eq("active", true).order("created_at");
+  if (options.automationId) query = query.eq("id", options.automationId);
+  const { data, error } = await query.returns<AutomationRow[]>();
+  if (error) {
+    Object.assign(lastRead, before);
+    throw new Error(`Supabase: ${error.message}`);
+  }
+  const flows = (data ?? []).filter((flow) => flow.accounts && flow.accounts.status !== "expired");
+  const accounts = [...new Map(flows.map((flow) => [flow.account_id, flow.accounts!])).values()];
+  if (!manual) watched = accounts.map(({ id, ig_user_id }) => ({ id, ig_user_id }));
+  // A pausa compartilhada entre servidores vem junto com os fluxos.
+  applyMetaPause(accounts);
+  if (flows.length === 0 || isPaused()) return report;
+
+  // 1º o direct, que é onde a pessoa está esperando: resposta a story, "Já segui" e mensagem seguinte.
+  if (readDirect) {
+    // As três etapas olham as mesmas conversas: uma leitura só por conta, por rodada.
+    const cache: DirectCache = { readings: new Map(), incomplete: new Set() };
+    const startedAt = Date.now();
+    for (const { id } of accounts) {
+      if (directSeen.has(id)) continue;
+      const reads = flows.map((flow) => (flow.account_id === id && flow.last_polled_at ? new Date(flow.last_polled_at).getTime() : 0));
+      directSeen.set(id, Math.max(...reads));
+    }
+    const stories = flows.filter((flow) => flow.template === STORY_TEMPLATE);
+    const done = [
+      await step("story", () => runStoryReplies(report, tokens, stories, cache)),
+      await step("portao", () => runFollowGates(report, tokens, accounts, cache, options.automationId)),
+      await step("seguinte", () => runFollowups(report, tokens, cache, options.automationId)),
+    ];
+    // Tudo lido e atendido (ou ninguém esperava nada): a próxima leitura volta só até aqui.
+    if (!manual && !isPaused() && done.every(Boolean)) {
+      for (const { id } of accounts) if (!cache.incomplete.has(id)) directSeen.set(id, startedAt);
+    }
+  } else if (checkGates) {
+    await step("portao", () => runFollowGates(report, tokens, accounts, null));
+  }
+
+  // 2º os comentários: a leitura põe os novos na fila, e a fila é atendida por ordem de chegada.
+  const commentFlows = flows.filter((flow) => flow.template !== STORY_TEMPLATE);
+  report.automations += commentFlows.length;
+  if (manual) {
+    for (const flow of commentFlows) await step("comentarios", () => readPost(report, tokens, flow));
+  } else if (readPosts) {
+    for (const account of accounts) {
+      const own = commentFlows.filter((flow) => flow.account_id === account.id);
+      if (own.length > 0) await step("comentarios", () => readAccount(report, tokens, own));
+    }
+  }
+  await step("fila", () => attendQueue(report, tokens, flows, options.automationId));
 
   report.metaUsagePct = getMetaUsage().pct;
-  if (pauseSaved) await pauseSaved;
-  else if (report.errors.length === 0) await clearMetaPauseLevel();
+  if (!(await pauseWasSaved()) && report.errors.length === 0) await clearMetaPauseLevel();
 
   return report;
 }
 
-/**
- * Um comentário fica "pending" só durante o envio. Se continua assim depois de 5 min, o envio foi interrompido
- * (servidor reiniciado, tempo esgotado): apaga a reserva e faz o fluxo reler os comentários desde aquele momento,
- * para a pessoa ainda receber. Só banco, nenhum pedido à Meta.
- */
-async function recoverStalePending() {
-  const { data: stale } = await db()
-    .from("automation_runs")
-    .select("id, automation_id, commented_at, created_at")
-    .eq("dm_status", "pending")
-    .lt("created_at", new Date(Date.now() - 5 * 60_000).toISOString())
-    .gt("created_at", new Date(Date.now() - PRIVATE_REPLY_WINDOW).toISOString())
-    .limit(50)
-    .returns<{ id: string; automation_id: string; commented_at: string | null; created_at: string }[]>();
-  if (!stale?.length) return;
-  const rewind = new Map<string, number>();
-  for (const run of stale) {
-    const at = new Date(run.commented_at ?? run.created_at).getTime();
-    rewind.set(run.automation_id, Math.min(rewind.get(run.automation_id) ?? Infinity, at));
-  }
-  await db().from("automation_runs").delete().in("id", stale.map((r) => r.id)).eq("dm_status", "pending");
-  for (const [id, at] of rewind) {
-    // A leitura já volta 15 min sozinha (OVERLAP_MS); recua o resto para alcançar o comentário.
-    await db()
-      .from("automations")
-      .update({ last_polled_at: new Date(at - 60_000 + OVERLAP_MS).toISOString() })
-      .eq("id", id)
-      .gt("last_polled_at", new Date(at - 60_000 + OVERLAP_MS).toISOString());
-  }
-  console.log(`[gatilhos] ${stale.length} comentário(s) interrompido(s) voltaram para a fila`);
+/** Faz o trabalho de cada item, alguns ao mesmo tempo, começando pelos primeiros da lista. Um erro não para os outros. */
+async function inParallel<T>(items: T[], work: (item: T) => Promise<void>) {
+  const queue = [...items];
+  const errors: unknown[] = [];
+  const worker = async () => {
+    for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+      try {
+        await work(next);
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(AT_ONCE, items.length) }, worker));
+  if (errors.length > 0) throw errors[0];
 }
 
-async function acquireLock(automationId: string): Promise<boolean> {
-  const now = new Date();
+/* ---------- Leitura dos comentários ---------- */
+
+/** Um comentário que o fluxo atende. */
+export type MatchedComment = { flow: AutomationRow; comment: InstagramComment; keyword: string };
+
+/** Os comentários que o fluxo atende: os de outras pessoas, com a palavra-chave. */
+export const matching = (flow: AutomationRow, comments: InstagramComment[]): MatchedComment[] =>
+  comments.flatMap((comment) => {
+    if (comment.fromId === flow.accounts?.ig_user_id || comment.username === flow.accounts?.username) return [];
+    const keyword = findKeyword(comment.text, flow.keywords);
+    return keyword ? [{ flow, comment, keyword }] : [];
+  });
+
+/**
+ * Lê os comentários novos de uma conta e põe na fila os que têm a palavra-chave. UMA chamada traz os mais novos de
+ * todos os posts recentes. Post antigo, ou com mais comentários do que a lista traz, é lido sozinho.
+ */
+async function readAccount(report: EngineReport, tokens: Map<string, string>, flows: AutomationRow[]) {
+  const account = flows[0].accounts!;
+  const readAt = new Date();
+  let recent: Awaited<ReturnType<typeof listRecentCommentsByMedia>> | null = null;
+  try {
+    recent = await listRecentCommentsByMedia(await accountToken(tokens, account.id), account.ig_user_id);
+  } catch (err) {
+    report.errors.push({ automationId: `conta ${account.id}`, error: `Comentários: ${errorMessage(err)}` });
+    noteRateLimit(err);
+    // Se a lista falhou por outro motivo, os fluxos são lidos um a um, devagar (abaixo).
+  }
+  const pace = metaPace();
+  if (pace === "parado") return;
+
+  const oldPostEveryMs = OLD_POST_EVERY_MS[isNotified(account.ig_user_id, "comment") ? "essencial" : pace];
+  const alone: AutomationRow[] = [];
+  const read: string[] = [];
+  const found: MatchedComment[] = [];
+  for (const flow of flows) {
+    const entry = recent?.get(flow.media_id);
+    if (!entry) {
+      const failed = failedReads.get(flow.id);
+      const triedAt = Math.max(flow.last_polled_at ? new Date(flow.last_polled_at).getTime() : 0, failed?.at ?? 0);
+      if (Date.now() - triedAt >= (failed?.temporary ? READ_AGAIN_MS : oldPostEveryMs)) alone.push(flow);
+      else report.skippedPace = (report.skippedPace ?? 0) + 1;
+      continue;
+    }
+    const cutoff = commentCutoff(flow);
+    const fresh = entry.comments.filter((c) => new Date(c.timestamp).getTime() >= cutoff);
+    if (entry.more && fresh.length > 0 && fresh.length === entry.comments.length) {
+      alone.push(flow);
+    } else {
+      found.push(...matching(flow, fresh));
+      read.push(flow.id);
+    }
+  }
+
+  await queueFound(found);
+  // Todos os fluxos que vieram na lista foram lidos: registra numa operação só.
+  if (read.length > 0) {
+    await db().from("automations").update({ last_polled_at: readAt.toISOString(), last_error: null }).in("id", read);
+  }
+  await inParallel(alone, (flow) => readPost(report, tokens, flow));
+}
+
+/** Lê um post sozinho e põe na fila os comentários novos que têm a palavra-chave. */
+async function readPost(report: EngineReport, tokens: Map<string, string>, flow: AutomationRow) {
+  if (isPaused()) return;
+  const readAt = new Date();
+  try {
+    await queueFound(matching(flow, await fetchNewComments(await accountToken(tokens, flow.account_id), flow)));
+    await db().from("automations").update({ last_polled_at: readAt.toISOString(), last_error: null }).eq("id", flow.id);
+    failedReads.delete(flow.id);
+  } catch (err) {
+    noteRateLimit(err);
+    failedReads.set(flow.id, { at: Date.now(), temporary: isTemporary(err) || isRateLimit(err) });
+    const message = postIsGone(err)
+      ? "O Instagram não encontra este post: ele foi apagado ou arquivado, ou o app perdeu o acesso à conta."
+      : errorMessage(err);
+    report.errors.push({ automationId: flow.id, error: message });
+    await db().from("automations").update({ last_error: message }).eq("id", flow.id);
+  }
+}
+
+/** Põe na fila o que a leitura achou, e repara se algum deles devia ter vindo por aviso. */
+async function queueFound(found: MatchedComment[]) {
+  const added = await enqueue(found, WAITING.turn);
+  for (const { flow, comment } of added) {
+    foundWithoutNotice(flow.accounts!.ig_user_id, "comment", new Date(comment.timestamp).getTime());
+  }
+}
+
+/* ---------- Fila de comentários ---------- */
+
+/**
+ * Por que um comentário está na fila (aparece no painel). Na fila = "pending" com motivo. "pending" sem motivo é quem
+ * está sendo atendido agora ou, se já faz 5 minutos, quem ficou pela metade porque o servidor reiniciou.
+ */
+export const WAITING = {
+  turn: "Esperando a vez: sai assim que houver vaga.",
+  meta: "A Meta pediu para esperar: sai assim que ela liberar.",
+  access: "A conta perdeu o acesso à Meta: entre de novo em Contas.",
+  failure: "A Meta não respondeu: vai tentar de novo em alguns minutos.",
+  refused: "A Meta recusou por enquanto: nova tentativa em 30 minutos.",
+  database: "O banco falhou no meio do envio: vai tentar de novo em alguns minutos.",
+} as const;
+const INTERRUPTED_MS = 5 * 60_000;
+const REFUSED_MS = 30 * 60_000;
+/** Falhas seguidas que param a fila da conta por uns minutos: a Meta está com problema, e insistir gastaria o limite. */
+const FAILURES_IN_A_ROW = 3;
+const QUEUE_REST_MINUTES = 5;
+
+type WaitingRow = {
+  id: string;
+  automation_id: string;
+  account_id: string;
+  comment_id: string;
+  commenter_id: string | null;
+  commenter_username: string | null;
+  comment_text: string | null;
+  commented_at: string | null;
+  keyword: string | null;
+  dm_error: string | null;
+  updated_at: string;
+};
+
+/** O registro de um comentário, como ele entra no banco. */
+const runRow = ({ flow, comment, keyword }: MatchedComment) => ({
+  automation_id: flow.id,
+  account_id: flow.account_id,
+  comment_id: comment.id,
+  media_id: flow.media_id,
+  commenter_id: comment.fromId,
+  commenter_username: comment.username,
+  comment_text: comment.text,
+  commented_at: comment.timestamp || null,
+  keyword,
+});
+
+/**
+ * Comentários que já têm registro no banco. A leitura volta 15 min a cada vez e reencontra os mesmos: sem isto, cada
+ * reencontro custaria uma consulta.
+ */
+const handled = new Set<string>();
+function rememberHandled(commentId: string) {
+  if (handled.size >= 10_000) handled.clear();
+  handled.add(commentId);
+}
+
+/** Põe comentários na fila. Quem já tem registro não muda. Devolve os que entraram agora. */
+export async function enqueue(list: MatchedComment[], reason: string): Promise<MatchedComment[]> {
+  const unknown = list.filter(({ comment }) => !handled.has(comment.id));
+  if (unknown.length === 0) return [];
+  someoneWaiting = true;
   const { data, error } = await db()
-    .from("automations")
-    .update({ locked_until: new Date(now.getTime() + LOCK_MS).toISOString() })
-    .eq("id", automationId)
-    .or(`locked_until.is.null,locked_until.lt.${now.toISOString()}`)
-    .select("id");
+    .from("automation_runs")
+    .upsert(
+      unknown.map((item) => ({ ...runRow(item), dm_error: reason })),
+      { onConflict: "comment_id", ignoreDuplicates: true },
+    )
+    .select("comment_id")
+    .returns<{ comment_id: string }[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
-  return (data ?? []).length > 0;
+  const added = new Set((data ?? []).map((row) => row.comment_id));
+  for (const { comment } of unknown) rememberHandled(comment.id);
+  return unknown.filter(({ comment }) => added.has(comment.id));
+}
+
+/** Quem da conta já pode ser atendido, do mais antigo para o mais novo. */
+async function loadQueue(accountId: string, automationId?: string): Promise<WaitingRow[]> {
+  const before = (ms: number) => new Date(Date.now() - ms).toISOString();
+  let query = db()
+    .from("automation_runs")
+    .select(
+      "id, automation_id, account_id, comment_id, commenter_id, commenter_username, comment_text, commented_at, keyword, dm_error, updated_at, automations!inner(active)",
+    )
+    .eq("account_id", accountId)
+    .eq("dm_status", "pending")
+    .eq("automations.active", true)
+    // Quem ainda tem de esperar fica de fora aqui, para não ocupar o lugar dos outros na lista.
+    .or(
+      [
+        `dm_error.neq."${WAITING.refused}"`,
+        `and(dm_error.is.null,updated_at.lt.${before(INTERRUPTED_MS)})`,
+        `and(dm_error.eq."${WAITING.refused}",updated_at.lt.${before(REFUSED_MS)})`,
+      ].join(","),
+    )
+    .order("commented_at")
+    .limit(500);
+  if (automationId) query = query.eq("automation_id", automationId);
+  const { data, error } = await query.returns<WaitingRow[]>();
+  if (error || (data ?? []).length > 0) someoneWaiting = true;
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return (data ?? []).filter((row) => readyAgain(row.comment_id));
+}
+
+/** A fila está sendo atendida agora? Duas rodadas juntas passariam do limite por hora. */
+let attendingQueue = false;
+
+/** Atende a fila por ordem de chegada, até onde o limite de cada conta deixa. O resto fica para a próxima rodada. */
+async function attendQueue(report: EngineReport, tokens: Map<string, string>, flows: AutomationRow[], automationId?: string) {
+  if (attendingQueue) return;
+  attendingQueue = true;
+  try {
+    const byId = new Map(flows.map((flow) => [flow.id, flow]));
+    // Desmarca antes de olhar: se alguém entrar na fila durante a consulta, a próxima rodada olha de novo.
+    someoneWaiting = false;
+    const turn: WaitingRow[] = [];
+    for (const accountId of new Set(flows.map((flow) => flow.account_id))) {
+      const waiting = (await loadQueue(accountId, automationId)).filter((row) => byId.has(row.automation_id));
+      if (waiting.length === 0 || !readyAgain(`fila ${accountId}`, QUEUE_REST_MINUTES)) continue;
+      turn.push(...waiting.slice(0, Math.min(MAX_DMS_PER_ACCOUNT_PER_RUN, await privateReplyBudget(accountId))));
+    }
+    await loadConfigs([...new Set(turn.map((row) => byId.get(row.automation_id)!))]);
+
+    /** Contas que a Meta mandou esperar, ou em que está falhando: ninguém mais delas é atendido nesta rodada. */
+    const stopped = new Set<string>();
+    const inARow = new Map<string, number>();
+    await inParallel(turn, async (row) => {
+      const flow = byId.get(row.automation_id)!;
+      const accountId = row.account_id;
+      if (stopped.has(accountId) || isPaused()) return;
+      try {
+        const outcome = await attendWaiting(row, flow, await accountToken(tokens, accountId), report);
+        tally(report, outcome);
+        if (outcome === "deferred") stopped.add(accountId);
+        if (outcome === "retry") {
+          inARow.set(accountId, (inARow.get(accountId) ?? 0) + 1);
+          if (inARow.get(accountId) === FAILURES_IN_A_ROW) {
+            stopped.add(accountId);
+            countFailure(`fila ${accountId}`);
+          }
+        } else if (outcome !== "already") {
+          inARow.delete(accountId);
+          failures.delete(`fila ${accountId}`);
+        }
+      } catch (err) {
+        report.errors.push({ automationId: flow.id, error: `Fila: ${errorMessage(err)}` });
+      }
+    });
+  } finally {
+    attendingQueue = false;
+  }
+}
+
+/** Atende uma pessoa da fila. */
+async function attendWaiting(row: WaitingRow, flow: AutomationRow, token: string, report: EngineReport): Promise<Outcome> {
+  const comment: InstagramComment = {
+    id: row.comment_id,
+    text: row.comment_text ?? "",
+    timestamp: row.commented_at ?? "",
+    username: row.commenter_username,
+    fromId: row.commenter_id,
+  };
+  // De antes de o fluxo ser religado: sai da fila, com o portão que abriu, para um comentário novo dela valer.
+  if (row.commented_at !== null && new Date(row.commented_at).getTime() < new Date(flow.starts_at).getTime()) {
+    await db().from("automation_runs").delete().eq("id", row.id).eq("dm_status", "pending").eq("updated_at", row.updated_at);
+    if (isGate(flow.template)) await closeGate(flow, comment);
+    return "already";
+  }
+  const igUserId = flow.accounts!.ig_user_id;
+  return inLane(personLane(igUserId, comment.fromId ?? comment.id), () =>
+    processComment({ token, flow, igUserId, comment, keyword: row.keyword ?? "", waiting: row, report }),
+  );
+}
+
+/** Reserva um comentário para atender agora. Devolve o id do registro, ou null se outra execução já cuidou dele. */
+async function claimComment(item: MatchedComment, waiting?: WaitingRow): Promise<string | null> {
+  const runs = db().from("automation_runs");
+  const { data, error } = await (waiting
+    ? // Da fila: só sai se ninguém mexeu nele desde que foi lido.
+      runs.update({ dm_error: null }).eq("id", waiting.id).eq("dm_status", "pending").eq("updated_at", waiting.updated_at)
+    : runs.upsert(runRow(item), { onConflict: "comment_id", ignoreDuplicates: true })
+  ).select("id");
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  rememberHandled(item.comment.id);
+  return (data?.[0]?.id as string | undefined) ?? null;
 }
 
 /** A partir de quando um comentário é novo: início do gatilho e última leitura (com folga de 15 min). */
-function commentCutoff(automation: AutomationRow): number {
-  const startsAt = new Date(automation.starts_at).getTime();
-  const lastPolled = automation.last_polled_at ? new Date(automation.last_polled_at).getTime() - OVERLAP_MS : 0;
+function commentCutoff(flow: AutomationRow): number {
+  const startsAt = new Date(flow.starts_at).getTime();
+  const lastPolled = flow.last_polled_at ? new Date(flow.last_polled_at).getTime() - OVERLAP_MS : 0;
   return Math.max(startsAt, lastPolled, Date.now() - PRIVATE_REPLY_WINDOW);
 }
 
 /** Lê o post: comentários novos, do mais novo para o mais velho. */
-async function fetchNewComments(token: string, automation: AutomationRow): Promise<InstagramComment[]> {
-  const cutoff = commentCutoff(automation);
+async function fetchNewComments(token: string, flow: AutomationRow): Promise<InstagramComment[]> {
+  const cutoff = commentCutoff(flow);
 
   const result: InstagramComment[] = [];
   let after: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const { comments, next } = await listComments(token, automation.media_id, after);
+    const { comments, next } = await listComments(token, flow.media_id, after);
     let reachedOld = false;
     for (const comment of comments) {
       if (new Date(comment.timestamp).getTime() < cutoff) {
@@ -605,245 +848,448 @@ async function fetchNewComments(token: string, automation: AutomationRow): Promi
   return result;
 }
 
-type Outcome = "already" | "sent" | "gated" | "failed" | "duplicate" | "old" | "deferred";
+/** O portão que a pessoa já tem no fluxo. */
+async function personGate(automationId: string, personId: string): Promise<PersonGate | null> {
+  const { data, error } = await db()
+    .from("follow_gates")
+    .select("id, status, comment_id")
+    .eq("automation_id", automationId)
+    .eq("commenter_id", personId)
+    .maybeSingle<PersonGate>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return data;
+}
 
-async function processComment(input: {
-  token: string;
-  automation: AutomationRow;
-  igUserId: string;
-  comment: InstagramComment;
-  keyword: string;
-}): Promise<Outcome> {
-  const { token, automation, igUserId, comment, keyword } = input;
-
-  // 1. Reserva o comentário. Se já existe, outra execução cuidou dele.
-  const { data: claimed, error: claimError } = await db()
+/** A pessoa já recebeu o link deste fluxo? */
+async function alreadyReceived(automationId: string, personId: string): Promise<boolean> {
+  const { count, error } = await db()
     .from("automation_runs")
-    .upsert(
-      {
-        automation_id: automation.id,
-        account_id: automation.account_id,
-        comment_id: comment.id,
-        media_id: automation.media_id,
-        commenter_id: comment.fromId,
-        commenter_username: comment.username,
-        comment_text: comment.text,
-        commented_at: comment.timestamp || null,
-        keyword,
-      },
-      { onConflict: "comment_id", ignoreDuplicates: true },
-    )
-    .select("id");
-  if (claimError) throw new Error(`Supabase: ${claimError.message}`);
-  const runId = claimed?.[0]?.id as string | undefined;
+    .select("id", { count: "exact", head: true })
+    .eq("automation_id", automationId)
+    .eq("commenter_id", personId)
+    .eq("dm_status", "sent");
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return (count ?? 0) > 0;
+}
+
+/** Tudo que é só consulta para atender um comentário. */
+type Lookups = {
+  /** Quantas respostas privadas a conta ainda pode mandar agora. */
+  budget: Promise<number>;
+  gate?: Promise<PersonGate | null>;
+  follows?: Promise<boolean | null>;
+  received?: Promise<boolean>;
+};
+
+/** Começa todas as consultas de uma vez: cada ida ao banco ou à Meta custa de 0,3 a 1 segundo. */
+function startLookups(token: string, flow: AutomationRow, personId: string): Lookups {
+  const lookups: Lookups = {
+    budget: privateReplyBudget(flow.account_id),
+    ...(isGate(flow.template)
+      ? { gate: personGate(flow.id, personId), follows: getFollowStatus(token, personId) }
+      : { received: alreadyReceived(flow.id, personId) }),
+  };
+  // Se o comentário já for de outra execução, ninguém espera por elas: um erro aqui não pode derrubar o servidor.
+  for (const lookup of Object.values(lookups)) lookup.catch(() => {});
+  return lookups;
+}
+
+/**
+ * O que aconteceu com um comentário (ou uma resposta a story):
+ *  - "already": outra execução já cuidou (ou está cuidando) dele;
+ *  - "deferred": sem vaga, ou a Meta pediu para esperar; ele fica na fila e ninguém mais deve ser atendido agora;
+ *  - "retry": a Meta falhou; ele fica na fila e os outros seguem;
+ *  - "refused": a Meta não aceita esta pessoa por enquanto; ele fica na fila e os outros seguem.
+ */
+export type Outcome = "already" | "sent" | "gated" | "failed" | "duplicate" | "old" | "deferred" | "retry" | "refused";
+const staysInQueue = (outcome: Outcome) => outcome === "deferred" || outcome === "retry" || outcome === "refused";
+
+/** Conta no relatório da rodada quem foi atendido. */
+function tally(report: EngineReport, outcome: Outcome) {
+  if (outcome === "already" || staysInQueue(outcome)) return;
+  report.matched++;
+  if (outcome === "sent") report.sent++;
+  if (outcome === "gated") report.gated++;
+  if (outcome === "duplicate") report.duplicates++;
+  if (outcome === "failed") report.failed++;
+}
+
+type Finish = (fields: Record<string, unknown>) => PromiseLike<{ error: { message: string } | null }>;
+/** Põe o comentário na fila (para ser atendido depois), com o motivo. */
+type Hold = (reason: string) => Promise<void>;
+
+type CommentInput = MatchedComment & { token: string; igUserId: string; report?: EngineReport };
+
+/**
+ * Atende um comentário com a palavra-chave, ou uma resposta a story. Com `instant` (aviso na hora), as consultas saem junto com a reserva, para
+ * a pessoa esperar menos. `waiting` é o registro dele, quando já estava na fila.
+ */
+export async function processComment(input: CommentInput & { instant?: boolean; waiting?: WaitingRow }): Promise<Outcome> {
+  const { token, flow, comment, keyword } = input;
+  const lookups = input.instant && comment.fromId ? startLookups(token, flow, comment.fromId) : null;
+
+  const runId = await claimComment({ flow, comment, keyword }, input.waiting);
   if (!runId) return "already";
 
-  const finish = (fields: Record<string, unknown>) => db().from("automation_runs").update(fields).eq("id", runId);
+  const save = (fields: Record<string, unknown>) => db().from("automation_runs").update(fields).eq("id", runId);
+  const finish: Finish = async (fields) => {
+    const result = await save(fields);
+    // O banco só aceita um "enviado" por pessoa em cada fluxo: se ela já tem, este conta como repetido.
+    return result.error?.code === "23505" ? save({ ...fields, dm_status: "skipped_duplicate" }) : result;
+  };
+  const hold: Hold = async (reason) => {
+    someoneWaiting = true;
+    await save({ dm_error: reason }).eq("dm_status", "pending");
+  };
+  try {
+    const claimed = { ...input, lookups, finish, hold };
+    const outcome = await (flow.template === STORY_TEMPLATE ? answerStory(claimed) : answerComment(claimed));
+    if (!staysInQueue(outcome)) {
+      failures.delete(comment.id);
+      linkTried.delete(comment.id);
+    }
+    return outcome;
+  } catch (err) {
+    countFailure(comment.id);
+    await hold(WAITING.database);
+    throw err;
+  }
+}
 
-  // 2. Fora da janela de 7 dias da Meta.
+/** Falhas passageiras de um comentário, portão ou mensagem seguinte: quantas vezes seguidas e quando foi a última. */
+const failures = new Map<string, { times: number; at: number }>();
+
+/** Conta mais uma falha (as do mesmo meio minuto valem por uma) e devolve quantas já foram. */
+function countFailure(key: string): number {
+  const last = failures.get(key);
+  const at = Date.now();
+  const times = last && at - last.at < 30_000 ? last.times : (last?.times ?? 0) + 1;
+  failures.set(key, { times, at });
+  return times;
+}
+
+/** Já dá para tentar de novo? A espera dobra a cada falha seguida: 1, 2, 4… até 30 minutos. */
+function readyAgain(key: string, maxMinutes = 30): boolean {
+  const last = failures.get(key);
+  return !last || Date.now() - last.at >= Math.min(maxMinutes, 2 ** (last.times - 1)) * 60_000 - SLACK_MS;
+}
+
+/** Depois disso (cerca de 12 horas) é dado como falha, para não ser tentado para sempre. */
+const MAX_TRIES = 30;
+
+/** Comentários de fluxo com portão em que a primeira tentativa sem resposta mandava o link, e não o pedido para seguir. */
+const linkTried = new Set<string>();
+
+/** Directs comuns que a Meta deixou sem resposta: de quem, e quantas vezes seguidas. */
+const unanswered = new Map<string, number>();
+
+function countUnanswered(key: string): number {
+  const times = (unanswered.get(key) ?? 0) + 1;
+  unanswered.set(key, times);
+  return times;
+}
+
+/**
+ * O envio falhou por um motivo passageiro? Então o comentário vai para a fila. Devolve null quando não é o caso.
+ * Não sai em dobro: a Meta aceita uma resposta privada por comentário e recusa a segunda.
+ */
+async function postpone(err: unknown, commentId: string, hold: Hold): Promise<"deferred" | "retry" | "refused" | null> {
+  if (noteRateLimit(err) || tokenRefused(err)) {
+    await hold(tokenRefused(err) ? WAITING.access : WAITING.meta);
+    return "deferred";
+  }
+  const refused = refusedForNow(err);
+  if ((!refused && !isTemporary(err)) || countFailure(commentId) >= MAX_TRIES) return null;
+  await hold(refused ? WAITING.refused : WAITING.failure);
+  return refused ? "refused" : "retry";
+}
+
+/**
+ * Resposta privada a um comentário. A Meta aceita uma só por comentário: se a conexão cair sem resposta, repete na hora.
+ * Se a repetida é recusada (`repeated`), é porque uma já tinha chegado, e a pessoa não fica sem nem recebe duas.
+ */
+async function privateReply(
+  token: string,
+  igUserId: string,
+  commentId: string,
+  message: Record<string, unknown>,
+  buttons?: string[],
+): Promise<{ messageId: string | null; repeated?: boolean }> {
+  const send = () => sendPrivateReply(token, igUserId, commentId, message, buttons);
+  try {
+    return await send();
+  } catch (first) {
+    if (!noAnswer(first) || timedOut(first)) throw first;
+    try {
+      return await send();
+    } catch (second) {
+      if (alreadyReplied(second)) return { messageId: null, repeated: true };
+      // Continua sem dar para saber se a primeira chegou: para quem chamou, a Meta não respondeu.
+      noteRateLimit(second);
+      throw first;
+    }
+  }
+}
+
+/**
+ * Direct comum (não é resposta a um comentário): aqui a Meta não recusa a repetida. Se ela não respondeu, não se sabe
+ * se a mensagem saiu: tenta mais uma vez na próxima conferência e, se acontecer de novo, para por aí (`unsure`), para a
+ * pessoa não receber a mesma mensagem várias vezes.
+ */
+async function sendAtMostTwice(
+  key: string,
+  send: () => Promise<{ messageId: string | null }>,
+): Promise<{ messageId: string | null; unsure?: boolean }> {
+  try {
+    const sent = await send();
+    unanswered.delete(key);
+    return sent;
+  } catch (err) {
+    if (!noAnswer(err) || neverArrived(err) || countUnanswered(key) < 2) throw err;
+    unanswered.delete(key);
+    return { messageId: null, unsure: true };
+  }
+}
+
+type ClaimedComment = CommentInput & { lookups: Lookups | null; finish: Finish; hold: Hold };
+
+/** Responde um comentário já reservado. */
+async function answerComment(input: ClaimedComment): Promise<Outcome> {
+  const { token, flow, igUserId, comment, lookups, finish, hold } = input;
+
+  // Chegou no limite de respostas por hora: fica na fila, e a leitura atende quando houver vaga.
+  if (lookups && (await lookups.budget) <= 0) {
+    await hold(WAITING.turn);
+    return "deferred";
+  }
+
+  // Fora da janela de 7 dias da Meta.
   if (comment.timestamp && Date.now() - new Date(comment.timestamp).getTime() > PRIVATE_REPLY_WINDOW) {
     await finish({ dm_status: "skipped_old", reply_status: "skipped" });
     return "old";
   }
 
-  if (isGate(automation.template)) {
-    return processGateComment({
-      token,
-      automation,
-      igUserId,
-      comment,
-      finish,
-      release: () => db().from("automation_runs").delete().eq("id", runId),
-    });
+  if (isGate(flow.template)) return processGateComment(input);
+
+  // Um direct por pessoa por gatilho.
+  if (comment.fromId && (await (lookups?.received ?? alreadyReceived(flow.id, comment.fromId)))) {
+    await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
+    await recordContact(flow, comment, false);
+    return "duplicate";
   }
 
-  // 3. Um direct por pessoa por gatilho.
-  if (comment.fromId) {
-    const { count } = await db()
-      .from("automation_runs")
-      .select("id", { count: "exact", head: true })
-      .eq("automation_id", automation.id)
-      .eq("commenter_id", comment.fromId)
-      .eq("dm_status", "sent");
-    if ((count ?? 0) > 0) {
-      await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
-      await recordContact(automation, comment, false);
-      return "duplicate";
-    }
-  }
-
-  // 4. Direct (resposta privada) com os botões de link.
-  const vars = linkVars(automation, comment.username);
-  let dmSent = false;
+  // Direct (resposta privada) com os botões de link.
+  const vars = linkVars(flow, comment.username);
   try {
-    const dm = await sendLinkPrivateReply(token, igUserId, comment.id, automation, vars);
-    dmSent = true;
-    await finish({ dm_status: "sent", dm_message_id: dm.messageId, dm_error: null });
-    await queueFollowup(automation, comment);
+    const dm = await sendLinkPrivateReply(token, igUserId, comment.id, flow, vars);
+    await mustSave(() => finish({ dm_status: "sent", dm_message_id: dm.messageId, dm_error: null }));
+    await queueFollowup(flow, comment.fromId, comment.username);
   } catch (err) {
-    if (noteRateLimit(err)) {
-      // Limite da Meta: solta a reserva; o comentário é atendido quando liberar (a leitura tem 15 min de folga).
-      await db().from("automation_runs").delete().eq("id", runId);
-      return "deferred";
-    }
+    const later = await postpone(err, comment.id, hold);
+    if (later) return later;
     if (alreadyReplied(err)) {
       // Já tinha saído numa tentativa anterior (interrompida antes de registrar): conta como enviado.
       await finish({ dm_status: "sent", dm_error: null, reply_status: "skipped" });
-      await recordContact(automation, comment, true);
+      await queueFollowup(flow, comment.fromId, comment.username);
+      await recordContact(flow, comment, true);
       return "duplicate";
     }
     await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
+    await recordContact(flow, comment, false);
+    return "failed";
   }
 
-  // 5. Resposta pública (só se o direct saiu).
-  if (dmSent) {
-    if (automation.public_reply_text) {
-      try {
-        const reply = await replyToComment(token, comment.id, renderTemplate(automation.public_reply_text, vars));
-        await finish({ reply_status: "sent", reply_id: reply.id, reply_error: null });
-      } catch (err) {
-        await finish({ reply_status: "failed", reply_error: errorMessage(err) });
-      }
-    } else {
-      await finish({ reply_status: "skipped" });
-    }
-  }
-
-  await recordContact(automation, comment, dmSent);
-  return dmSent ? "sent" : "failed";
+  await replyInPublic(input, vars);
+  await recordContact(flow, comment, true);
+  return "sent";
 }
 
-async function recordContact(automation: AutomationRow, comment: InstagramComment, dmSent: boolean) {
+/** Resposta pública no comentário (só depois que o direct saiu). */
+async function replyInPublic({ token, flow, comment, finish }: ClaimedComment, vars: ReturnType<typeof linkVars>) {
+  if (!flow.public_reply_text) {
+    await finish({ reply_status: "skipped" });
+    return;
+  }
+  try {
+    const reply = await replyToComment(token, comment.id, renderTemplate(flow.public_reply_text, vars));
+    await finish({ reply_status: "sent", reply_id: reply.id, reply_error: null });
+  } catch (err) {
+    await finish({ reply_status: "failed", reply_error: errorMessage(err) });
+  }
+}
+
+async function recordContact(flow: AutomationRow, comment: InstagramComment, dmSent: boolean) {
   if (!comment.fromId) return;
   await db().rpc("record_contact", {
-    p_account_id: automation.account_id,
+    p_account_id: flow.account_id,
     p_ig_scoped_id: comment.fromId,
     p_username: comment.username,
-    p_automation_id: automation.id,
+    p_automation_id: flow.id,
     p_comment_text: comment.text,
     p_dm_sent: dmSent,
   });
 }
 
-type Finish = (fields: Record<string, unknown>) => PromiseLike<unknown>;
-/** Solta a reserva do comentário (para ser atendido de novo depois). */
-type Release = () => PromiseLike<unknown>;
+/**
+ * Registro de uma mensagem que já saiu: se ele se perder, a pessoa recebe de novo ou fica sem o link. Tenta 3 vezes e
+ * devolve se conseguiu.
+ */
+async function mustSave(write: () => PromiseLike<{ error: { message: string } | null }>): Promise<boolean> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const { error } = await write();
+    if (!error) return true;
+    console.error(`[gatilhos] o banco não registrou um envio (tentativa ${attempt}):`, error.message);
+    await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+  }
+  return false;
+}
 
 /** Comentário num gatilho com portão: segue → link; não segue → pedido para seguir e abre o portão. */
-async function processGateComment(input: {
-  token: string;
-  automation: AutomationRow;
-  igUserId: string;
-  comment: InstagramComment;
-  finish: Finish;
-  release: Release;
-}): Promise<Outcome> {
-  const { token, automation, igUserId, comment, finish, release } = input;
+async function processGateComment(input: ClaimedComment): Promise<Outcome> {
+  const { token, flow, igUserId, comment, finish, hold, lookups } = input;
   if (!comment.fromId) {
     await finish({ dm_status: "failed", dm_error: "Comentário sem o ID de quem comentou.", reply_status: "skipped" });
     return "failed";
   }
 
-  const { data: gate } = await db()
-    .from("follow_gates")
-    .select("id, status")
-    .eq("automation_id", automation.id)
-    .eq("commenter_id", comment.fromId)
-    .maybeSingle<{ id: string; status: string }>();
+  const gate = await (lookups?.gate ?? personGate(flow.id, comment.fromId));
+  /** Aberto por este mesmo comentário: uma tentativa anterior dele ficou pela metade, já com o pedido a caminho. */
+  const own = gate?.comment_id === comment.id;
 
   if (gate?.status === "delivered") {
-    await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
-    await recordContact(automation, comment, false);
+    await finish({ dm_status: own ? "sent" : "skipped_duplicate", reply_status: "skipped" });
+    await recordContact(flow, comment, own);
     return "duplicate";
   }
 
-  const vars = linkVars(automation, comment.username);
+  const vars = linkVars(flow, comment.username);
   let follows: boolean | null;
   try {
-    follows = await getFollowStatus(token, comment.fromId);
+    follows = await (lookups?.follows ?? getFollowStatus(token, comment.fromId));
   } catch (err) {
+    const later = await postpone(err, comment.id, hold);
+    if (later) return later;
     // Quem nunca mandou mensagem para a conta ainda não deu consentimento: a Meta não deixa ler o perfil
     // (erro #230). Nesse caso vai o pedido com o botão "Já segui"; quando a pessoa toca, abre a conversa
-    // e o portão consegue conferir se ela segue.
-    if (noteRateLimit(err)) {
-      await release();
-      return "deferred";
-    }
-    if (!/\(#230\)|consent/i.test(errorMessage(err))) {
-      await finish({ dm_status: "failed", dm_error: `Conferir se segue: ${errorMessage(err)}`, reply_status: "skipped" });
-      return "failed";
-    }
+    // e o portão consegue conferir se ela segue. Com qualquer outro erro também: melhor pedir do que não responder.
+    if (!/\(#230\)|consent/i.test(errorMessage(err))) console.error("[gatilhos] conferir se segue:", errorMessage(err));
     follows = false;
   }
 
-  // Já tem portão aberto e ainda não segue: não manda outro pedido (nada de spam).
-  if (gate && !follows) {
+  // Já pediu para ela seguir, por outro comentário, e ela ainda não segue: não manda outro pedido (nada de spam).
+  // Se aquele pedido venceu (7 dias), vale pedir de novo.
+  if (gate && !own && gate.status !== "expired" && !follows) {
     await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
-    await recordContact(automation, comment, false);
+    await recordContact(flow, comment, false);
     return "duplicate";
   }
 
   let messageId: string | null = null;
+  // O portão abre junto com o pedido, e não depois: se o servidor cair ou a Meta não responder no meio, fica registrado
+  // que o que saiu foi o pedido, e não o link.
+  let opening: Promise<boolean> | true = follows || own ? true : openGate(flow, comment);
   try {
-    if (follows) {
-      messageId = (await sendLinkPrivateReply(token, igUserId, comment.id, automation, vars)).messageId;
-      await queueFollowup(automation, comment);
-    } else {
-      const gateText = renderTemplate(automation.gate_text ?? automation.dm_text, vars);
-      try {
-        // Tenta com o botão "Já segui"; se a Meta não aceitar botão na resposta privada, vai só texto.
-        messageId = (await sendPrivateReply(token, igUserId, comment.id, gateText, [GATE_BUTTON])).messageId;
-      } catch {
-        messageId = (await sendPrivateReply(token, igUserId, comment.id, gateText + GATE_BUTTON_FALLBACK)).messageId;
-      }
-    }
+    const sent = follows
+      ? await sendLinkPrivateReply(token, igUserId, comment.id, flow, vars)
+      : await sendFollowRequest(token, igUserId, comment.id, renderTemplate(flow.gate_text ?? flow.dm_text, vars));
+    messageId = sent.messageId;
+    // Uma mensagem já tinha chegado, e a tentativa anterior era o pedido: pode ter sido ele, e não o link de agora.
+    if (own && sent.repeated) follows = false;
   } catch (err) {
-    if (noteRateLimit(err)) {
-      await release();
-      return "deferred";
-    }
-    if (!alreadyReplied(err)) {
+    await opening;
+    const replied = alreadyReplied(err);
+    const later = await postpone(err, comment.id, hold);
+    // O pedido não saiu: fecha o portão, para um novo comentário dela poder receber o pedido. Só fica aberto se ainda
+    // vai haver outra tentativa e ele pode ter saído, porque a Meta não respondeu agora ou da outra vez.
+    const maybeSent = own || isTemporary(err);
+    if (!follows && !replied && !(later && maybeSent)) await closeGate(flow, comment);
+    if (follows && !own && isTemporary(err)) linkTried.add(comment.id);
+    if (later) return later;
+    if (!replied) {
       await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
-      await recordContact(automation, comment, false);
+      await recordContact(flow, comment, false);
       return "failed";
     }
-    // Já tinha saído numa tentativa anterior: segue como entregue e abre o portão normalmente.
-  }
-
-  const now = new Date().toISOString();
-  await finish({ dm_status: follows ? "sent" : "gated", dm_message_id: messageId, dm_error: null });
-  await db()
-    .from("follow_gates")
-    .upsert(
-      {
-        automation_id: automation.id,
-        account_id: automation.account_id,
-        commenter_id: comment.fromId,
-        commenter_username: comment.username,
-        comment_id: comment.id,
-        status: follows ? "delivered" : "waiting_reply",
-        ...(follows ? { delivered_at: now, delivered_message_id: messageId } : {}),
-        last_checked_at: now,
-      },
-      { onConflict: "automation_id,commenter_id" },
-    );
-
-  if (automation.public_reply_text) {
-    try {
-      const reply = await replyToComment(token, comment.id, renderTemplate(automation.public_reply_text, vars));
-      await finish({ reply_status: "sent", reply_id: reply.id, reply_error: null });
-    } catch (err) {
-      await finish({ reply_status: "failed", reply_error: errorMessage(err) });
+    // Já tinha saído numa tentativa anterior. Se não dá para saber que era o link, vale como se fosse o pedido: o
+    // portão fica aberto, e o link vai quando ela tocar no botão.
+    if (follows && !linkTried.has(comment.id)) {
+      follows = false;
+      if (!own) opening = openGate(flow, comment);
     }
-  } else {
-    await finish({ reply_status: "skipped" });
   }
 
-  await recordContact(automation, comment, Boolean(follows));
+  if (follows) {
+    const now = new Date().toISOString();
+    await saveGate(flow, comment, { status: "delivered", delivered_at: now, delivered_message_id: messageId, last_checked_at: now });
+    await queueFollowup(flow, comment.fromId, comment.username);
+  } else if (!(await opening)) {
+    // Sem o portão, o toque dela não seria reconhecido: tenta de novo quando o banco voltar.
+    countFailure(comment.id);
+    await hold(WAITING.database);
+    return "retry";
+  }
+  await mustSave(() => finish({ dm_status: follows ? "sent" : "gated", dm_message_id: messageId, dm_error: null }));
+
+  await replyInPublic(input, vars);
+  await recordContact(flow, comment, Boolean(follows));
   return follows ? "sent" : "gated";
 }
 
-type GateRow = {
+type PersonGate = { id: string; status: string; comment_id: string };
+
+const saveGate = (flow: AutomationRow, comment: InstagramComment, fields: Record<string, unknown>) =>
+  mustSave(() =>
+    db()
+      .from("follow_gates")
+      .upsert(
+        {
+          automation_id: flow.id,
+          account_id: flow.account_id,
+          commenter_id: comment.fromId,
+          commenter_username: comment.username,
+          comment_id: comment.id,
+          ...fields,
+        },
+        { onConflict: "automation_id,commenter_id" },
+      ),
+  );
+
+/** Abre o portão da pessoa. Se ela já teve um, que venceu, começa de novo. */
+function openGate(flow: AutomationRow, comment: InstagramComment): Promise<boolean> {
+  const now = new Date().toISOString();
+  return saveGate(flow, comment, {
+    status: "waiting_reply",
+    created_at: now,
+    last_checked_at: now,
+    last_user_message_id: null,
+    last_user_message_at: null,
+    nudged_message_id: null,
+    last_error: null,
+  });
+}
+
+/** O pedido não saiu: apaga o portão que este comentário tinha aberto. */
+async function closeGate(flow: AutomationRow, comment: InstagramComment) {
+  await db()
+    .from("follow_gates")
+    .delete()
+    .eq("automation_id", flow.id)
+    .eq("comment_id", comment.id)
+    .eq("status", "waiting_reply")
+    .is("last_user_message_id", null);
+}
+
+/** Pedido para seguir, com o botão "Já segui". Se a Meta não aceitar botão na resposta privada, vai só o texto. */
+async function sendFollowRequest(token: string, igUserId: string, commentId: string, text: string) {
+  try {
+    return await privateReply(token, igUserId, commentId, { text }, [GATE_BUTTON]);
+  } catch (err) {
+    if (!messageRefused(err)) throw err;
+    return privateReply(token, igUserId, commentId, { text: text + GATE_BUTTON_FALLBACK });
+  }
+}
+
+export type GateRow = {
   id: string;
   automation_id: string;
   account_id: string;
@@ -860,43 +1306,40 @@ type GateRow = {
   automations: (FollowupConfig & { dm_text: string; nudge_text: string | null; link_url: string | null; active: boolean }) | null;
 };
 
-/** Portões e mensagens seguintes velhos demais são encerrados (rodada de faxina, uma por minuto). */
-async function expireOldWaits() {
+/** As colunas de GateRow, menos os textos do fluxo. */
+export const GATE_COLUMNS =
+  "id, automation_id, account_id, comment_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, last_checked_at, created_at";
+/** Os textos do fluxo que o portão usa. */
+export const GATE_TEXT_COLUMNS = "dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active";
+
+/** Portões, mensagens seguintes e comentários na fila há mais de 7 dias são encerrados (rotina de hora em hora). */
+export async function expireOldWaits() {
   const cutoff = new Date(Date.now() - GATE_TTL).toISOString();
+  await db().from("automation_runs").update({ dm_status: "skipped_old", dm_error: null, reply_status: "skipped" }).eq("dm_status", "pending").lt("created_at", cutoff);
   await db().from("follow_gates").update({ status: "expired" }).in("status", ["waiting_reply", "waiting_follow"]).lt("created_at", cutoff);
   await db().from("followups").update({ status: "expired" }).eq("status", "waiting_reply").lt("created_at", cutoff);
 }
 
 /**
- * Portões abertos: lê as conversas recentes do direct de cada conta, registra quem respondeu
- * e, dentro das 24h da Meta, confere se já segue. Segue → manda o link. Não segue → lembrete
- * (um por resposta da pessoa).
+ * Portões abertos: vê quem tocou em "Já segui" nas conversas recentes e, dentro das 24h da Meta, confere se já segue.
+ * Segue → manda o link. Não segue → um lembrete. Com `cache` null, não lê o direct: só reconfere quem tocou há pouco.
  */
 async function runFollowGates(
   report: EngineReport,
   tokens: Map<string, string>,
+  accounts: WatchedAccount[],
+  cache: DirectCache | null,
   automationId?: string,
-  onlyAccountId?: string,
-  cache: DirectCache = new Map(),
 ) {
   const now = Date.now();
 
-  // Quais contas têm gente no portão (sem baixar a lista de pessoas).
-  let accountIds: string[];
-  if (onlyAccountId) accountIds = [onlyAccountId];
-  else {
-    const { data: ids, error: idsError } = await db().rpc("open_gate_accounts");
-    if (idsError) throw new Error(`Supabase: ${idsError.message}`);
-    accountIds = ((ids ?? []) as unknown[]).map(String);
+  // Contas com gente no portão (sem baixar a lista de pessoas): sem ninguém, não precisa ler o direct.
+  let withGates: string[] | null = null;
+  if (cache && !automationId) {
+    const { data, error } = await db().rpc("open_gate_accounts");
+    if (error) throw new Error(`Supabase: ${error.message}`);
+    withGates = ((data ?? []) as unknown[]).map(String);
   }
-  if (accountIds.length === 0) return;
-
-  const { data: accountRows, error: accountsError } = await db()
-    .from("accounts")
-    .select("id, ig_user_id, status")
-    .in("id", accountIds)
-    .returns<{ id: string; ig_user_id: string; status: string }[]>();
-  if (accountsError) throw new Error(`Supabase: ${accountsError.message}`);
 
   // Textos do fluxo, carregados uma vez por fluxo e só quando alguém do portão vai receber mensagem.
   const configs = new Map<string, Promise<GateRow["automations"]>>();
@@ -907,7 +1350,7 @@ async function runFollowGates(
         (async () => {
           const { data: row, error: configError } = await db()
             .from("automations")
-            .select("dm_text, nudge_text, link_url, buttons, followup_text, followup_buttons, followup_label, active")
+            .select(GATE_TEXT_COLUMNS)
             .eq("id", id)
             .single<NonNullable<GateRow["automations"]>>();
           if (configError) throw new Error(`Supabase: ${configError.message}`);
@@ -918,19 +1361,18 @@ async function runFollowGates(
     return configs.get(id)!;
   };
 
-  for (const account of accountRows ?? []) {
-    if (account.status === "expired") continue;
+  for (const account of accounts) {
     const accountId = account.id;
-    const token = await accountToken(tokens, accountId);
+    if (withGates && !withGates.includes(accountId)) continue;
 
-    // Última mensagem de cada pessoa nas conversas recentes.
-    // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
-    let conversations: ConversationSummary[];
-    try {
-      conversations = await recentDirect(cache, token, account.ig_user_id, accountId);
-    } catch (err) {
-      report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
-      continue;
+    // Se a leitura do direct desta conta falhar, quem tocou há pouco ainda é conferido, e as outras contas seguem.
+    let conversations: ConversationSummary[] = [];
+    if (cache) {
+      try {
+        conversations = await recentDirect(cache, await accountToken(tokens, accountId), account.ig_user_id, accountId);
+      } catch (err) {
+        report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
+      }
     }
     // Último "Já segui" de cada pessoa. Qualquer outra mensagem dela é ignorada pelo portão.
     const lastFromPerson = new Map<string, { id: string; createdTime: string }>();
@@ -943,132 +1385,211 @@ async function runFollowGates(
     }
 
     // Só as pessoas com o que fazer: tocaram em "Já segui" agora, ou tocaram há pouco e ainda estão sendo
-    // conferidas. Quem está parado no portão nem sai do banco.
+    // conferidas (ou ninguém conseguiu conferir). Quem está parado no portão nem sai do banco.
     const tappers = [...lastFromPerson.keys()].filter((id) => /^[0-9]+$/.test(id));
-    const recentTap = new Date(now - GATE_CHECK_AFTER_TAP_MS).toISOString();
+    const since = (ms: number) => new Date(now - ms).toISOString();
     let query = db()
       .from("follow_gates")
-      .select(
-        "id, automation_id, account_id, comment_id, commenter_id, commenter_username, status, last_user_message_id, last_user_message_at, nudged_message_id, checks, last_checked_at, created_at, automations!inner(active)",
-      )
+      .select(`${GATE_COLUMNS}, automations!inner(active)`)
       .eq("account_id", accountId)
       .in("status", ["waiting_reply", "waiting_follow"])
       .eq("automations.active", true)
       .or(
-        tappers.length > 0
-          ? `commenter_id.in.(${tappers.join(",")}),last_user_message_at.gt.${recentTap}`
-          : `last_user_message_at.gt.${recentTap}`,
+        [
+          `last_user_message_at.gt.${since(GATE_CHECK_AFTER_TAP_MS)}`,
+          `and(last_checked_at.is.null,last_user_message_at.gt.${since(MESSAGING_WINDOW)})`,
+          ...(tappers.length > 0 ? [`commenter_id.in.(${tappers.join(",")})`] : []),
+        ].join(","),
       );
     if (automationId) query = query.eq("automation_id", automationId);
     const { data: gates, error } = await query.returns<GateRow[]>();
     if (error) throw new Error(`Supabase: ${error.message}`);
 
-    for (const gate of gates ?? []) {
+    await inParallel(gates ?? [], async (gate) => {
       // Só mexe em quem tem o que fazer: um "Já segui" novo, ou um recente ainda sendo conferido.
       // Quem está parado não gera nenhuma operação no banco (com centenas de pessoas no portão, isso pesava).
-      const seen = lastFromPerson.get(gate.commenter_id);
-      const hasNewTap = Boolean(seen && seen.id !== gate.last_user_message_id);
-      const lastTapAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
-      const stillChecking = Boolean(gate.last_user_message_id) && now - lastTapAt <= GATE_CHECK_AFTER_TAP_MS;
-      if (!hasNewTap && !stillChecking) continue;
+      const tap = lastFromPerson.get(gate.commenter_id);
+      const hasNewTap = Boolean(tap && isNewTap(gate, tap));
+      if (tap && hasNewTap) foundWithoutNotice(account.ig_user_id, "message", new Date(tap.createdTime).getTime());
+      if (!hasNewTap && !(worthChecking(gate) && readyAgain(`portão ${gate.id}`))) return;
       // Cada conferência de "segue?" é um pedido à Meta, e ela limita os pedidos por hora: nos 2 primeiros
       // minutos depois do toque confere a cada leitura do direct; depois, a cada 2 min.
-      const sinceCheck = gate.last_checked_at ? now - new Date(gate.last_checked_at).getTime() : Infinity;
-      if (!hasNewTap && sinceCheck < (now - lastTapAt <= GATE_QUICK_CHECK_MS ? 4_000 : GATE_SLOW_CHECK_INTERVAL)) continue;
-      // A Meta pediu para esperar: nenhuma conferência nem envio até o prazo.
-      if (Date.now() < metaPausedUntil) continue;
+      const sinceTap = now - new Date(gate.last_user_message_at ?? 0).getTime();
+      const sinceCheck = now - new Date(gate.last_checked_at ?? 0).getTime();
+      if (!hasNewTap && sinceCheck < (sinceTap <= GATE_QUICK_CHECK_MS ? 4_000 : GATE_SLOW_CHECK_INTERVAL)) return;
+      // O aviso na hora já está cuidando desta pessoa.
+      const lane = personLane(account.ig_user_id, gate.commenter_id);
+      if (laneBusy(lane)) return;
 
-      // Trava a pessoa enquanto cuida dela: duas rodadas ao mesmo tempo nunca mandam a mesma mensagem.
-      const fresh = await claimGate(gate.id);
-      if (!fresh) continue;
-      // Relê depois de travar: outra rodada pode ter acabado de mandar o lembrete ou o link.
-      if (fresh.status !== "waiting_reply" && fresh.status !== "waiting_follow") {
-        await db().from("follow_gates").update({ locked_until: null }).eq("id", gate.id);
-        continue;
+      const token = await accountToken(tokens, accountId);
+      await inLane(lane, () =>
+        attendGate({ gate, igUserId: account.ig_user_id, token, tap, texts: () => gateConfig(gate.automation_id), report }),
+      );
+    });
+  }
+}
+
+/** Um "Já segui" da pessoa: o ID da mensagem e quando ela mandou. */
+export type GateTap = { id: string; createdTime: string };
+
+/**
+ * O toque é novidade para este portão? Precisa vir depois do último que já vimos e não ser de antes do pedido
+ * (com 1 min de folga). Compara a hora, e não só o ID: a mesma mensagem pode chegar pelo aviso e pela leitura (que só
+ * traz os segundos), e um aviso atrasado pode chegar depois de um mais novo.
+ */
+function isNewTap(gate: Pick<GateRow, "created_at" | "last_user_message_id" | "last_user_message_at">, tap: GateTap): boolean {
+  const at = new Date(tap.createdTime).getTime();
+  const lastAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
+  return tap.id !== gate.last_user_message_id && at > lastAt + 1_000 && at >= new Date(gate.created_at).getTime() - 60_000;
+}
+
+/**
+ * Ainda vale conferir quem tocou em "Já segui"? Por 15 min depois do toque. Se a conferência dele ainda não deu certo
+ * (last_checked_at vazio: a Meta tinha pedido para esperar, ou falhou), enquanto a conversa estiver aberta. Toque sem o
+ * ID da mensagem já foi atendido sem certeza de que o link chegou: só um toque novo vale.
+ */
+function worthChecking(gate: Pick<GateRow, "last_user_message_id" | "last_user_message_at" | "last_checked_at">): boolean {
+  if (!gate.last_user_message_id || !gate.last_user_message_at) return false;
+  const age = Date.now() - new Date(gate.last_user_message_at).getTime();
+  return age <= (gate.last_checked_at ? GATE_CHECK_AFTER_TAP_MS : MESSAGING_WINDOW);
+}
+
+/**
+ * Cuida de uma pessoa do portão: confere se ela já segue e manda o link. Se tocou e ainda não segue, manda o
+ * lembrete (um só). Devolve o que aconteceu:
+ *  - "delivered": o link saiu;
+ *  - "waiting": ela tocou há pouco e ainda não segue (ou não deu para saber): vale conferir de novo daqui a pouco;
+ *  - "busy": outro servidor está cuidando dela agora;
+ *  - "none": não há o que fazer.
+ */
+export async function attendGate(input: {
+  gate: GateRow;
+  igUserId: string;
+  token: string;
+  tap: GateTap | undefined;
+  /** Textos do fluxo (só são pedidos depois de travar a pessoa). */
+  texts: () => Promise<GateRow["automations"]>;
+  /** Resposta de "ela segue a conta?" que já foi pedida, para sair junto com a trava. */
+  follows?: Promise<boolean | null>;
+  report: EngineReport;
+}): Promise<"delivered" | "waiting" | "busy" | "none"> {
+  const { gate, igUserId, token, tap, report } = input;
+
+  // Trava a pessoa enquanto cuida dela: duas rodadas ao mesmo tempo nunca mandam a mesma mensagem.
+  const fresh = await claimGate(gate.id);
+  if (!fresh) return "busy";
+  const save = (fields: Record<string, unknown>) =>
+    db().from("follow_gates").update({ locked_until: null, ...fields }).eq("id", gate.id);
+  // Relê depois de travar: outra rodada pode ter acabado de mandar o lembrete ou o link.
+  if (fresh.status !== "waiting_reply" && fresh.status !== "waiting_follow") {
+    await save({});
+    return "none";
+  }
+  Object.assign(gate, fresh);
+  // O toque novo entra no registro mesmo se a conferência falhar: a próxima rodada continua dele.
+  let tapped = {};
+  if (tap && isNewTap(gate, tap)) {
+    tapped = { last_user_message_id: tap.id, last_user_message_at: new Date(tap.createdTime).toISOString(), last_checked_at: null };
+    Object.assign(gate, tapped);
+    lastTapAt = Date.now();
+  }
+  // A Meta pediu para esperar: nenhuma conferência nem envio até lá. O toque já registrado é atendido quando ela liberar.
+  if (isPaused()) {
+    await save(tapped);
+    return "none";
+  }
+
+  let sending = false;
+  try {
+    const texts = await input.texts();
+    if (!texts?.active) {
+      await save({});
+      return "none";
+    }
+    if (!worthChecking(gate)) {
+      await save(tapped);
+      return "none";
+    }
+
+    const follows = await (input.follows ?? getFollowStatus(token, gate.commenter_id));
+    failures.delete(`portão ${gate.id}`);
+    const checked = { ...tapped, checks: gate.checks + 1, last_checked_at: new Date().toISOString() };
+    const vars = linkVars(texts, gate.commenter_username);
+
+    if (follows) {
+      sending = true;
+      const sent = await sendAtMostTwice(gate.id, () => deliverLink(token, igUserId, gate.commenter_id, texts, vars));
+      if (sent.unsure) {
+        // Pode não ter chegado: o portão continua aberto, e o link só sai de novo se ela tocar de novo.
+        const problem = "A Meta não respondeu ao envio do link. Se a pessoa não recebeu, é só ela tocar de novo no botão.";
+        await mustSave(() => save({ ...checked, last_user_message_id: null, last_error: problem }));
+        return "none";
       }
-      Object.assign(gate, fresh);
-      try {
-        gate.automations = await gateConfig(gate.automation_id);
-        if (!gate.automations?.active) {
-          await db().from("follow_gates").update({ locked_until: null }).eq("id", gate.id);
-          continue;
-        }
-        const update: Record<string, unknown> = { locked_until: null };
-        let lastMessageId = gate.last_user_message_id;
-        let lastMessageAt = gate.last_user_message_at ? new Date(gate.last_user_message_at).getTime() : 0;
-
-        const latest = lastFromPerson.get(gate.commenter_id);
-        const latestAt = latest ? new Date(latest.createdTime).getTime() : 0;
-        if (latest && latest.id !== gate.last_user_message_id && latestAt >= new Date(gate.created_at).getTime() - 60_000) {
-          lastMessageId = latest.id;
-          lastMessageAt = latestAt;
-          update.last_user_message_id = latest.id;
-          update.last_user_message_at = new Date(latestAt).toISOString();
-        }
-
-        // Sem "Já segui" ainda, ou o último foi há mais de 15 min: não confere nem manda nada.
-        if (!lastMessageId || now - lastMessageAt > Math.min(MESSAGING_WINDOW, GATE_CHECK_AFTER_TAP_MS)) {
-          await db().from("follow_gates").update(update).eq("id", gate.id);
-          continue;
-        }
-
-        const follows = await getFollowStatus(token, gate.commenter_id);
-        update.checks = gate.checks + 1;
-        update.last_checked_at = new Date().toISOString();
-        const vars = linkVars(gate.automations!, gate.commenter_username);
-
-        if (follows) {
-          const sent = await deliverLink(token, account.ig_user_id, gate.commenter_id, gate.automations!, vars);
-          // A conversa está aberta (ela tocou no botão): a mensagem seguinte sai logo depois do link.
-          if (gate.automations!.followup_text) {
-            await sendFollowup(token, account.ig_user_id, gate.commenter_id, gate.automations!, vars);
-            report.followups++;
-          }
-          Object.assign(update, {
+      report.gateDelivered++;
+      // Registra o link na mesma hora (se o servidor desligar agora, ele não sai de novo). A mensagem seguinte vai
+      // junto: a conversa está aberta, porque ela tocou no botão.
+      const [followupError] = await Promise.all([
+        sendFollowupAfterLink({
+          token,
+          igUserId,
+          flow: { ...texts, id: gate.automation_id, account_id: gate.account_id },
+          personId: gate.commenter_id,
+          username: gate.commenter_username,
+          repliedAt: gate.last_user_message_at!,
+          report,
+        }),
+        mustSave(() =>
+          save({
+            ...checked,
             status: "delivered",
             delivered_at: new Date().toISOString(),
             delivered_message_id: sent.messageId,
             last_error: null,
-          });
-          report.gateDelivered++;
-          // O comentário que abriu o portão passa a contar como direct enviado.
-          await db()
-            .from("automation_runs")
-            .update({ dm_status: "sent", dm_message_id: sent.messageId, dm_error: null })
-            .eq("automation_id", gate.automation_id)
-            .eq("comment_id", gate.comment_id);
-          await db().rpc("record_contact", {
-            p_account_id: accountId,
-            p_ig_scoped_id: gate.commenter_id,
-            p_username: gate.commenter_username,
-            p_automation_id: gate.automation_id,
-            p_comment_text: null,
-            p_dm_sent: true,
-          });
-        } else {
-          update.status = "waiting_follow";
-          // Um lembrete para cada resposta nova dela, nunca dois para a mesma.
-          // Espera alguns segundos antes do lembrete: a Meta às vezes demora para registrar o "seguir".
-          if (
-            gate.automations!.nudge_text &&
-            // Um lembrete só por pessoa: se tocar de novo sem seguir, não recebe outro (evita bloqueio por spam).
-            !gate.nudged_message_id &&
-            Date.now() - lastMessageAt > NUDGE_GRACE_MS
-          ) {
-            await sendMessage(token, account.ig_user_id, gate.commenter_id, renderTemplate(gate.automations!.nudge_text, vars), {
-              buttons: [GATE_BUTTON],
-            });
-            update.nudged_message_id = lastMessageId;
-            report.gateNudged++;
-          }
-        }
-        await db().from("follow_gates").update(update).eq("id", gate.id);
-      } catch (err) {
-        noteRateLimit(err);
-        await db().from("follow_gates").update({ last_error: errorMessage(err), locked_until: null }).eq("id", gate.id);
-        report.errors.push({ automationId: gate.automation_id, error: `Portão @${gate.commenter_username}: ${errorMessage(err)}` });
-      }
+          }),
+        ),
+      ]);
+      if (followupError) await save({ last_error: followupError });
+      // O comentário que abriu o portão passa a contar como direct enviado.
+      await db()
+        .from("automation_runs")
+        .update({ dm_status: "sent", dm_message_id: sent.messageId, dm_error: null })
+        .eq("automation_id", gate.automation_id)
+        .eq("comment_id", gate.comment_id);
+      await db().rpc("record_contact", {
+        p_account_id: gate.account_id,
+        p_ig_scoped_id: gate.commenter_id,
+        p_username: gate.commenter_username,
+        p_automation_id: gate.automation_id,
+        p_comment_text: null,
+        p_dm_sent: true,
+      });
+      return "delivered";
     }
+
+    // Um lembrete só por pessoa: se tocar de novo sem seguir, não recebe outro (evita bloqueio por spam).
+    // Espera alguns segundos antes do lembrete: a Meta às vezes demora para registrar o "seguir".
+    let nudged = {};
+    const sinceTap = Date.now() - new Date(gate.last_user_message_at!).getTime();
+    if (texts.nudge_text && !gate.nudged_message_id && sinceTap > NUDGE_GRACE_MS) {
+      const nudge = renderTemplate(texts.nudge_text, vars);
+      sending = true;
+      await sendAtMostTwice(`lembrete ${gate.id}`, () =>
+        sendMessage(token, igUserId, gate.commenter_id, nudge, { buttons: [GATE_BUTTON] }),
+      );
+      nudged = { nudged_message_id: gate.last_user_message_id };
+      report.gateNudged++;
+    }
+    await mustSave(() => save({ ...checked, ...nudged, status: "waiting_follow" }));
+    return "waiting";
+  } catch (err) {
+    const paused = noteRateLimit(err) || tokenRefused(err);
+    // Falha passageira: o toque continua valendo até alguém conseguir conferir. Outra falha conta como conferência,
+    // para não ser tentada o dia inteiro.
+    const again = countFailure(`portão ${gate.id}`) < MAX_TRIES && (paused || isTemporary(err));
+    await save({ ...tapped, last_checked_at: again ? null : new Date().toISOString(), last_error: errorMessage(err) });
+    report.errors.push({ automationId: gate.automation_id, error: `Portão @${gate.commenter_username}: ${errorMessage(err)}` });
+    // Só a conferência falhou (nenhuma mensagem no meio do caminho): dá para conferir de novo logo.
+    return sending || paused ? "none" : "waiting";
   }
 }
 
@@ -1116,17 +1637,18 @@ async function sendLinkPrivateReply(
   if (links.length > 0) {
     try {
       const text = renderTemplate(a.dm_text, { ...vars, link: "" }) || "Aqui está 👇";
-      return await sendPrivateReplyMessage(token, igUserId, commentId, buttonTemplate(text, links), quick);
-    } catch {
+      return await privateReply(token, igUserId, commentId, buttonTemplate(text, links), quick);
+    } catch (err) {
+      if (!messageRefused(err)) throw err;
       // segue para texto
     }
   }
   const text = withLinksAsText(full, links, /\{\{\s*link\s*\}\}/i.test(a.dm_text));
   try {
-    return await sendPrivateReply(token, igUserId, commentId, text, quick);
+    return await privateReply(token, igUserId, commentId, { text }, quick);
   } catch (err) {
-    if (!quick) throw err;
-    return sendPrivateReply(token, igUserId, commentId, text);
+    if (!quick || !messageRefused(err)) throw err;
+    return privateReply(token, igUserId, commentId, { text });
   }
 }
 
@@ -1143,7 +1665,8 @@ async function deliverLink(
     try {
       const text = renderTemplate(a.dm_text, { ...vars, link: "" }) || "Aqui está o seu link 👇";
       return await sendMessage(token, igUserId, recipientId, text, { links });
-    } catch {
+    } catch (err) {
+      if (!messageRefused(err)) throw err;
       // segue para o texto simples
     }
   }
@@ -1163,7 +1686,8 @@ async function sendFollowup(
   if (links.length > 0) {
     try {
       return await sendMessage(token, igUserId, recipientId, text, { links });
-    } catch {
+    } catch (err) {
+      if (!messageRefused(err)) throw err;
       return sendMessage(token, igUserId, recipientId, withLinksAsText(text, links, false));
     }
   }
@@ -1171,23 +1695,58 @@ async function sendFollowup(
 }
 
 /** Link saiu pelo 1º direct: a mensagem seguinte espera a pessoa tocar na resposta rápida (ou responder). */
-async function queueFollowup(automation: AutomationRow, comment: InstagramComment) {
-  if (!automation.followup_text || !comment.fromId) return;
+async function queueFollowup(
+  flow: { id: string; account_id: string; followup_text: string | null },
+  personId: string | null,
+  username: string | null,
+  /** Quando ela mandou a última mensagem, se a conversa já está aberta. */
+  repliedAt?: string,
+) {
+  if (!flow.followup_text || !personId) return;
   await db()
     .from("followups")
     .upsert(
       {
-        automation_id: automation.id,
-        account_id: automation.account_id,
-        commenter_id: comment.fromId,
-        commenter_username: comment.username,
+        automation_id: flow.id,
+        account_id: flow.account_id,
+        commenter_id: personId,
+        commenter_username: username,
         status: "waiting_reply",
+        ...(repliedAt ? { created_at: repliedAt } : {}),
       },
       { onConflict: "automation_id,commenter_id", ignoreDuplicates: true },
     );
 }
 
-type FollowupRow = {
+/**
+ * Mensagem seguinte logo depois do link (a conversa já está aberta). Devolve o erro em vez de parar tudo: o link já
+ * saiu, e um erro aqui não pode fazer o link sair de novo. Se a falha é passageira, ela fica na fila.
+ */
+async function sendFollowupAfterLink(input: {
+  token: string;
+  igUserId: string;
+  flow: FollowupConfig & { id: string; account_id: string };
+  personId: string;
+  username: string | null;
+  /** Quando ela tocou no botão ou respondeu o story. */
+  repliedAt: string;
+  report: EngineReport;
+}): Promise<string | null> {
+  const { token, igUserId, flow, personId, username, repliedAt, report } = input;
+  if (!flow.followup_text) return null;
+  try {
+    await sendFollowup(token, igUserId, personId, flow, linkVars(flow, username));
+    report.followups++;
+    return null;
+  } catch (err) {
+    if (noteRateLimit(err) || isTemporary(err)) await queueFollowup(flow, personId, username, repliedAt);
+    const message = `Mensagem seguinte: ${errorMessage(err)}`;
+    report.errors.push({ automationId: flow.id, error: message });
+    return message;
+  }
+}
+
+export type FollowupRow = {
   id: string;
   automation_id: string;
   account_id: string;
@@ -1198,23 +1757,22 @@ type FollowupRow = {
   accounts: { ig_user_id: string; status: string } | null;
 };
 
+/** As colunas de FollowupRow, menos a conta. */
+export const FOLLOWUP_COLUMNS =
+  "id, automation_id, account_id, commenter_id, commenter_username, created_at, automations(link_url, buttons, followup_text, followup_buttons, followup_label, active)";
+
 /** Mensagens seguintes pendentes: quando a pessoa toca/responde no direct, manda a mensagem seguinte. */
 async function runFollowups(
   report: EngineReport,
   tokens: Map<string, string>,
+  cache: DirectCache,
   automationId?: string,
-  onlyAccountId?: string,
-  cache: DirectCache = new Map(),
 ) {
-  const now = Date.now();
   let query = db()
     .from("followups")
-    .select(
-      "id, automation_id, account_id, commenter_id, commenter_username, created_at, automations(link_url, buttons, followup_text, followup_buttons, followup_label, active), accounts(ig_user_id, status)",
-    )
+    .select(`${FOLLOWUP_COLUMNS}, accounts(ig_user_id, status)`)
     .eq("status", "waiting_reply");
   if (automationId) query = query.eq("automation_id", automationId);
-  if (onlyAccountId) query = query.eq("account_id", onlyAccountId);
   const { data, error } = await query.returns<FollowupRow[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
 
@@ -1243,47 +1801,74 @@ async function runFollowups(
         if (at > (lastFromPerson.get(message.fromId) ?? 0)) lastFromPerson.set(message.fromId, at);
       }
     }
-    for (const f of items) {
-      const repliedAt = lastFromPerson.get(f.commenter_id) ?? 0;
-      // Só depois que ela tocou/respondeu (a Meta abre a conversa) e dentro de 24h.
-      if (repliedAt < new Date(f.created_at).getTime() - 60_000 || now - repliedAt > MESSAGING_WINDOW) continue;
-      const { data: claimed } = await db()
-        .from("followups")
-        .update({ locked_until: new Date(now + 30_000).toISOString() })
-        .eq("id", f.id)
-        .eq("status", "waiting_reply")
-        .or(`locked_until.is.null,locked_until.lt.${new Date(now).toISOString()}`)
-        .select("id");
-      if (!claimed?.length) continue;
-      try {
-        await sendFollowup(token, account.ig_user_id, f.commenter_id, f.automations!, linkVars(f.automations!, f.commenter_username));
-        await db().from("followups").update({ status: "sent", sent_at: new Date().toISOString(), locked_until: null, last_error: null }).eq("id", f.id);
-        report.followups++;
-      } catch (err) {
-        await db().from("followups").update({ last_error: errorMessage(err), locked_until: null }).eq("id", f.id);
-        report.errors.push({ automationId: f.automation_id, error: `Mensagem seguinte @${f.commenter_username}: ${errorMessage(err)}` });
-      }
-    }
+    await inParallel(items, async (row) => {
+      // O aviso na hora já está cuidando desta pessoa.
+      const lane = personLane(account.ig_user_id, row.commenter_id);
+      if (laneBusy(lane) || !readyAgain(`seguinte ${row.id}`)) return;
+      const repliedAt = lastFromPerson.get(row.commenter_id) ?? 0;
+      await inLane(lane, () => attendFollowup({ row, igUserId: account.ig_user_id, token, repliedAt, report }));
+    });
   }
 }
 
-type FreshGate = Pick<GateRow, "status" | "last_user_message_id" | "last_user_message_at" | "nudged_message_id" | "checks">;
+/** Manda a mensagem seguinte para quem tocou ou respondeu depois do link. Devolve se mandou. */
+export async function attendFollowup(input: {
+  row: FollowupRow;
+  igUserId: string;
+  token: string;
+  /** Quando a pessoa mandou a última mensagem (0 se ainda não mandou). */
+  repliedAt: number;
+  report: EngineReport;
+}): Promise<boolean> {
+  const { row, igUserId, token, repliedAt, report } = input;
+  const now = Date.now();
+  // Só depois que ela tocou/respondeu (a Meta abre a conversa) e dentro de 24h.
+  if (repliedAt < new Date(row.created_at).getTime() - 60_000 || now - repliedAt > MESSAGING_WINDOW) return false;
+  if (isPaused() || !row.automations?.active || !row.automations.followup_text) return false;
+
+  const { data: claimed } = await db()
+    .from("followups")
+    .update({ locked_until: new Date(now + PERSON_LOCK_MS).toISOString() })
+    .eq("id", row.id)
+    .eq("status", "waiting_reply")
+    .or(`locked_until.is.null,locked_until.lt.${new Date(now).toISOString()}`)
+    .select("id");
+  if (!claimed?.length) return false;
+  const save = (fields: Record<string, unknown>) => db().from("followups").update({ locked_until: null, ...fields }).eq("id", row.id);
+  try {
+    const flow = row.automations;
+    await sendAtMostTwice(row.id, () => sendFollowup(token, igUserId, row.commenter_id, flow, linkVars(flow, row.commenter_username)));
+    await mustSave(() => save({ status: "sent", sent_at: new Date().toISOString(), last_error: null }));
+    failures.delete(`seguinte ${row.id}`);
+    report.followups++;
+    return true;
+  } catch (err) {
+    // Recusada de vez (ex.: a pessoa bloqueou a conta): encerra, para não insistir a cada leitura do direct.
+    const passing = noteRateLimit(err) || tokenRefused(err) || refusedForNow(err) || isTemporary(err);
+    const again = countFailure(`seguinte ${row.id}`) < MAX_TRIES && passing;
+    await save({ last_error: errorMessage(err), ...(again ? {} : { status: "expired" }) });
+    report.errors.push({ automationId: row.automation_id, error: `Mensagem seguinte @${row.commenter_username}: ${errorMessage(err)}` });
+    return false;
+  }
+}
+
+type FreshGate = Pick<GateRow, "status" | "last_user_message_id" | "last_user_message_at" | "nudged_message_id" | "checks" | "last_checked_at">;
 
 /** Trava a pessoa e devolve o estado atual dela (ou null se outra rodada já está cuidando). */
 async function claimGate(gateId: string): Promise<FreshGate | null> {
   const now = new Date();
   const { data, error } = await db()
     .from("follow_gates")
-    .update({ locked_until: new Date(now.getTime() + 30_000).toISOString() })
+    .update({ locked_until: new Date(now.getTime() + PERSON_LOCK_MS).toISOString() })
     .eq("id", gateId)
     .or(`locked_until.is.null,locked_until.lt.${now.toISOString()}`)
-    .select("status, last_user_message_id, last_user_message_at, nudged_message_id, checks")
+    .select("status, last_user_message_id, last_user_message_at, nudged_message_id, checks, last_checked_at")
     .returns<FreshGate[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
   return data?.[0] ?? null;
 }
 
-/** Quantas respostas privadas a conta ainda pode mandar agora (janela móvel de 1 hora). */
+/** Quantas respostas privadas a conta ainda pode mandar (janela móvel de 1 hora). */
 async function privateReplyBudget(accountId: string): Promise<number> {
   const { count, error } = await db()
     .from("automation_runs")
@@ -1292,7 +1877,7 @@ async function privateReplyBudget(accountId: string): Promise<number> {
     .in("dm_status", ["sent", "gated", "failed"])
     .gt("updated_at", new Date(Date.now() - 60 * 60 * 1000).toISOString());
   if (error) throw new Error(`Supabase: ${error.message}`);
-  return Math.max(0, Math.min(MAX_DMS_PER_ACCOUNT_PER_RUN, MAX_PRIVATE_REPLIES_PER_HOUR - (count ?? 0)));
+  return Math.max(0, MAX_PRIVATE_REPLIES_PER_HOUR - (count ?? 0));
 }
 
 /**
@@ -1304,7 +1889,7 @@ async function runStoryReplies(
   report: EngineReport,
   tokens: Map<string, string>,
   automations: AutomationRow[],
-  cache: DirectCache = new Map(),
+  cache: DirectCache,
 ) {
   const byAccount = new Map<string, AutomationRow[]>();
   for (const a of automations) {
@@ -1326,91 +1911,96 @@ async function runStoryReplies(
       report.errors.push({ automationId: `conta ${accountId}`, error: `Direct: ${errorMessage(err)}` });
       continue;
     }
-    for (const conversation of conversations) {
+    await inParallel(conversations, async (conversation) => {
       for (const message of conversation.messages) {
-        if (!message.storyReply || !message.fromId || message.fromId === account.ig_user_id) continue;
-        // A Meta pediu para esperar: não reserva nem tenta enviar agora; a resposta fica para a próxima rodada.
-        if (Date.now() < metaPausedUntil) continue;
-        const sentAt = new Date(message.createdTime).getTime();
-        if (!sentAt || Date.now() - sentAt > MESSAGING_WINDOW) continue;
-
-        // Primeiro fluxo que serve: os com palavra-chave têm prioridade sobre o "qualquer resposta".
-        const ordered = [...flows].sort((a, b) => Number(a.keywords.length === 0) - Number(b.keywords.length === 0));
-        for (const flow of ordered) {
-          if (sentAt < new Date(flow.starts_at).getTime()) continue;
-          const keyword = flow.keywords.length === 0 ? "(qualquer resposta)" : findKeyword(message.text ?? "", flow.keywords);
-          if (!keyword) continue;
-
-          // Reserva a mensagem: duas rodadas nunca respondem a mesma resposta.
-          const { data: claimed, error } = await db()
-            .from("automation_runs")
-            .upsert(
-              {
-                automation_id: flow.id,
-                account_id: flow.account_id,
-                comment_id: message.id,
-                media_id: flow.media_id,
-                commenter_id: message.fromId,
-                commenter_username: message.fromUsername,
-                comment_text: message.text ?? "(resposta ao story)",
-                commented_at: message.createdTime,
-                keyword,
-              },
-              { onConflict: "comment_id", ignoreDuplicates: true },
-            )
-            .select("id");
-          if (error) throw new Error(`Supabase: ${error.message}`);
-          const runId = claimed?.[0]?.id as string | undefined;
-          if (!runId) break;
-          const finish = (fields: Record<string, unknown>) => db().from("automation_runs").update(fields).eq("id", runId);
-          report.matched++;
-
-          const { count } = await db()
-            .from("automation_runs")
-            .select("id", { count: "exact", head: true })
-            .eq("automation_id", flow.id)
-            .eq("commenter_id", message.fromId)
-            .eq("dm_status", "sent");
-          const contact = (dmSent: boolean) =>
-            db().rpc("record_contact", {
-              p_account_id: accountId,
-              p_ig_scoped_id: message.fromId,
-              p_username: message.fromUsername,
-              p_automation_id: flow.id,
-              p_comment_text: message.text,
-              p_dm_sent: dmSent,
-            });
-          if ((count ?? 0) > 0) {
-            await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
-            await contact(false);
-            report.duplicates++;
-            break;
-          }
-
-          try {
-            const vars = linkVars(flow, message.fromUsername);
-            const sent = await deliverLink(token, account.ig_user_id, message.fromId, flow, vars);
-            if (flow.followup_text) {
-              await sendFollowup(token, account.ig_user_id, message.fromId, flow, vars);
-              report.followups++;
-            }
-            await finish({ dm_status: "sent", dm_message_id: sent.messageId, dm_error: null, reply_status: "skipped" });
-            await contact(true);
-            report.sent++;
-          } catch (err) {
-            if (noteRateLimit(err)) {
-              // Limite de pedidos da Meta: solta a reserva para tentar de novo quando liberar, em vez de dar como falha.
-              await db().from("automation_runs").delete().eq("id", runId);
-              report.errors.push({ automationId: flow.id, error: `Story @${message.fromUsername}: a Meta pediu para esperar; será reenviado.` });
-            } else {
-              await finish({ dm_status: "failed", dm_error: errorMessage(err), reply_status: "skipped" });
-              await contact(false);
-              report.failed++;
-            }
-          }
-          break;
-        }
+        const personId = message.fromId;
+        if (!message.storyReply || !personId || personId === account.ig_user_id) continue;
+        await inLane(personLane(account.ig_user_id, personId), () =>
+          attendStoryReply({ message: { ...message, fromId: personId }, flows, igUserId: account.ig_user_id, token, report }),
+        );
       }
-    }
+    });
   }
+}
+
+/** Uma resposta a story que chegou no direct. */
+export type StoryReply = { id: string; createdTime: string; fromId: string; fromUsername: string | null; text: string | null };
+
+/** Responde uma resposta a story com o primeiro fluxo que serve. */
+export async function attendStoryReply(input: {
+  message: StoryReply;
+  flows: AutomationRow[];
+  igUserId: string;
+  token: string;
+  report: EngineReport;
+}): Promise<void> {
+  const { message, flows, igUserId, token, report } = input;
+  // Já tem registro, ou a Meta pediu para esperar (a próxima leitura do direct encontra de novo).
+  if (handled.has(message.id) || isPaused()) return;
+  const sentAt = new Date(message.createdTime).getTime();
+  if (!sentAt || Date.now() - sentAt > MESSAGING_WINDOW) return;
+
+  // Primeiro fluxo que serve: os com palavra-chave têm prioridade sobre o "qualquer resposta".
+  const ordered = [...flows].sort((a, b) => Number(a.keywords.length === 0) - Number(b.keywords.length === 0));
+  for (const flow of ordered) {
+    if (sentAt < new Date(flow.starts_at).getTime()) continue;
+    const keyword = flow.keywords.length === 0 ? "(qualquer resposta)" : findKeyword(message.text ?? "", flow.keywords);
+    if (!keyword) continue;
+
+    const comment = {
+      id: message.id,
+      text: message.text ?? "(resposta ao story)",
+      timestamp: message.createdTime,
+      username: message.fromUsername,
+      fromId: message.fromId,
+    };
+    tally(report, await processComment({ token, igUserId, flow, comment, keyword, report }));
+    return;
+  }
+}
+
+/** Manda o link a quem respondeu um story. É um direct comum: a conversa fica aberta por 24 horas. */
+async function answerStory(input: ClaimedComment): Promise<Outcome> {
+  const { token, flow, igUserId, comment, finish, hold, report = newReport() } = input;
+  const personId = comment.fromId!;
+  if (Date.now() - new Date(comment.timestamp).getTime() > MESSAGING_WINDOW) {
+    await finish({ dm_status: "skipped_old", reply_status: "skipped" });
+    return "old";
+  }
+  if (await alreadyReceived(flow.id, personId)) {
+    await finish({ dm_status: "skipped_duplicate", reply_status: "skipped" });
+    await recordContact(flow, comment, false);
+    return "duplicate";
+  }
+
+  let messageId: string | null = null;
+  let problem: string | null = null;
+  try {
+    const sent = await sendAtMostTwice(comment.id, () =>
+      deliverLink(token, igUserId, personId, flow, linkVars(flow, comment.username)),
+    );
+    messageId = sent.messageId;
+    if (sent.unsure) problem = "A Meta não respondeu às duas tentativas de envio: não dá para saber se o link chegou.";
+  } catch (err) {
+    const later = await postpone(err, comment.id, hold);
+    if (later) {
+      report.errors.push({ automationId: flow.id, error: `Story @${comment.username}: ${errorMessage(err)} (vai tentar de novo)` });
+      return later;
+    }
+    problem = errorMessage(err);
+  }
+  if (problem) {
+    await finish({ dm_status: "failed", dm_error: problem, reply_status: "skipped" });
+    await recordContact(flow, comment, false);
+    return "failed";
+  }
+
+  // Registra o link na mesma hora: se o servidor desligar agora, ele não sai de novo.
+  const [followupError] = await Promise.all([
+    sendFollowupAfterLink({ token, igUserId, flow, personId, username: comment.username, repliedAt: comment.timestamp, report }),
+    mustSave(() => finish({ dm_status: "sent", dm_message_id: messageId, dm_error: null, reply_status: "skipped" })),
+  ]);
+  if (followupError) await finish({ dm_error: followupError });
+  await recordContact(flow, comment, true);
+  return "sent";
 }

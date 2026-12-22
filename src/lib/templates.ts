@@ -2,8 +2,8 @@ import type { IconName } from "@/components/icons";
 
 /*
   Modelos de gatilho. Cada modelo preenche o formulário com um ponto de partida.
-  Os que precisam ler a resposta da pessoa no direct dependem de webhooks,
-  que a Meta só libera com o app publicado e com acesso avançado (etapa 2).
+  Os marcados como "em breve" precisam conversar com a pessoa no direct. As mensagens já chegam na hora
+  (webhook.ts); falta o motor saber conduzir essa conversa.
 */
 
 export type TemplateId =

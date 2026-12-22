@@ -51,7 +51,7 @@ export default function PrivacyPage() {
 
       <h2>Onde e como guardamos</h2>
       <p>
-        Os dados ficam num banco de dados no Supabase. O app roda na Vercel. Os tokens de acesso são criptografados
+        Os dados ficam num banco de dados no Supabase. O app roda num servidor próprio. Os tokens de acesso são criptografados
         com AES-256-GCM e só o servidor consegue abri-los. O acesso ao painel fica restrito às contas autorizadas.
       </p>
 

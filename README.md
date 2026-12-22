@@ -9,7 +9,7 @@ O storyboard do produto está em [`storyboard.html`](storyboard.html).
 
 - **Login unificado da Meta** (Instagram API with Unified Login): a pessoa entra com Instagram ou Facebook na tela oficial e escolhe quais contas profissionais compartilhar. Não precisa de Página do Facebook. O state protege contra CSRF.
 - **Token da empresa**: o login devolve um token de usuário do sistema do portfólio (BISU), que pode não vencer. Ele é salvo **criptografado (AES-256-GCM)** na tabela `accounts` do Supabase, e um login cobre todas as contas escolhidas.
-- **Conferência diária**: um cron confere cada token na Meta (`debug_token`), guarda as permissões e a validade, atualiza seguidores e posts e marca as contas cujo token não vale mais.
+- **Conferência diária**: todo dia o app confere cada token na Meta (`debug_token`), guarda as permissões e a validade, atualiza seguidores e posts e marca as contas cujo token não vale mais.
 - **Painel `/contas`**: mostra as contas conectadas, os números, o estado do token e as permissões concedidas.
 - **Design system** igual ao do storyboard: preto puro, bordas finas, Instrument Serif, Geist e Geist Mono.
 
@@ -17,7 +17,7 @@ Só podem entrar no painel as contas listadas em `ALLOWED_IG_USERNAMES`.
 
 ## Stack
 
-Next.js 16 (App Router, TypeScript, Tailwind 4) · Supabase (Postgres) · Vercel (hospedagem + cron) · Graph API (`graph.facebook.com`) via `fetch`, sem SDK de terceiros.
+Next.js 16 (App Router, TypeScript, Tailwind 4) · Supabase (Postgres e `pg_cron`) · servidor próprio com Docker (Easypanel) · Graph API (`graph.facebook.com`) via `fetch`, sem SDK de terceiros.
 
 ```
 src/
@@ -27,10 +27,17 @@ src/
     api/auth/instagram/route.ts      começa o login unificado
     api/auth/instagram/callback/     volta da Meta: token, contas, perfis, salva
     api/auth/logout/                 sai do painel
-    api/cron/sync-accounts/          confere tokens e atualiza perfis (cron diário)
+    api/cron/run-automations/        o robô: Agenda, gatilhos e cuidados de rotina (chamado pelo banco)
+    api/cron/sync-accounts/          conferência do dia, para chamar à mão
+    api/webhooks/instagram/          avisos na hora da Meta (comentário e direct)
   lib/
     instagram.ts                     cliente da Graph API (login, debug_token, contas, perfil)
     accounts.ts                      leitura e escrita das contas + conferência diária
+    engine.ts                        regras dos gatilhos, a leitura (rede de segurança) e a fila
+    webhook.ts · instant.ts          lê os avisos da Meta e atende na hora, com as mesmas regras
+    lanes.ts                         uma fila por pessoa, para os dois caminhos não se atropelarem
+    notified.ts                      os avisos estão chegando? é o que decide o ritmo da leitura
+    maintenance.ts                   cuidados de rotina (avisos ligados, tokens, dados, faxina)
     crypto.ts                        AES-256-GCM e HMAC
     session.ts                       cookie de sessão assinado
 supabase/migrations/                 SQL do banco
@@ -98,34 +105,52 @@ npm run dev:https
 
 Abra `https://localhost:3000` e clique em **Entrar com Instagram**. O `dev:https` cria um certificado local, porque a Meta exige HTTPS na URL de retorno.
 
-### 5. Produção (Vercel)
+### 5. Produção (servidor próprio, Easypanel)
 
-**No ar em [aut-space.vercel.app](https://aut-space.vercel.app).** O projeto `aut-space` fica no time "Leonardo Freitas' projects" e está ligado a este repositório: cada push na `main` publica sozinho.
+O app roda num serviço do Easypanel, montado pelo [`Dockerfile`](Dockerfile) a partir da `main` deste repositório. Um push não publica sozinho: depois dele, clique em **Implantar** no serviço (ou chame `deployAppService` pela API do Easypanel).
 
-As variáveis de produção já estão na Vercel, com os segredos marcados como sensíveis. `ALLOWED_IG_USERNAMES` ainda falta.
+As chaves ficam nas variáveis do serviço, nunca na imagem. São as mesmas do `.env.local`, com `APP_URL` igual ao endereço do servidor, sem barra no fim.
 
 URLs para o painel da Meta:
 
 | Campo na Meta | URL |
 | --- | --- |
-| URL de redirecionamento (configuração do login) | `https://aut-space.vercel.app/api/auth/instagram/callback` |
-| Domínios do aplicativo | `aut-space.vercel.app` |
-| URL da Política de Privacidade | `https://aut-space.vercel.app/privacidade` |
-| URL dos Termos de Serviço | `https://aut-space.vercel.app/termos` |
-| Exclusão de dados (URL de instruções) | `https://aut-space.vercel.app/exclusao-de-dados` |
+| URL de redirecionamento (configuração do login) | `https://SEU-DOMINIO/api/auth/instagram/callback` |
+| Domínios do aplicativo | `SEU-DOMINIO` |
+| URL da Política de Privacidade | `https://SEU-DOMINIO/privacidade` |
+| URL dos Termos de Serviço | `https://SEU-DOMINIO/termos` |
+| Exclusão de dados (URL de instruções) | `https://SEU-DOMINIO/exclusao-de-dados` |
 | Ícone do app | [`public/brand/aut-space-icon-1024.png`](public/brand/aut-space-icon-1024.png) |
 
-O `vercel.json` agenda `/api/cron/sync-accounts` todo dia às 9h UTC. A Vercel envia o `CRON_SECRET` sozinha.
+Quem chama o robô é o banco: o `pg_cron` roda `public.engine_tick()`, que chama `/api/cron/run-automations` uma vez por minuto (a cada 30 s quando há movimento) com o `CRON_SECRET` guardado no Vault. Cada chamada só faz o que estiver na hora, e quase sempre não fala com a Meta. De carona nessa chamada vão os cuidados de rotina ([`maintenance.ts`](src/lib/maintenance.ts)): de hora em hora, conferir se os avisos na hora continuam ligados; todo dia às 6h de Brasília, conferir o acesso das contas, atualizar os dados e limpar o armazenamento.
 
-Para testar a conferência manualmente:
+Para fazer a conferência do dia manualmente:
 
 ```bash
 curl -H "Authorization: Bearer $CRON_SECRET" https://SEU-DOMINIO/api/cron/sync-accounts
 ```
 
+### 6. Avisos na hora (webhooks)
+
+Com os webhooks, a Meta avisa cada comentário e cada direct, e a pessoa é atendida em segundos. A leitura continua como rede de segurança: ela pega o que a Meta não avisou ou o que chegou com o servidor fora do ar.
+
+- **Ritmo da leitura**: com os avisos chegando, a cada 5 minutos. Sem eles, o direct a cada 30 segundos e os comentários a cada minuto. Se a leitura achar alguém que a Meta não avisou, volta ao ritmo rápido por 6 horas.
+- **Fila**: quem não pode ser atendido na hora (700 respostas por hora, pausa pedida pela Meta, falha passageira) espera na fila e é atendido por ordem de chegada. Quando a Meta falha, a espera entre as tentativas dobra (1, 2, 4… até 30 minutos). A fila é o próprio registro em `automation_runs`, com `dm_status = 'pending'` e o motivo em `dm_error`. No painel aparece como "na fila".
+- **Pausa**: quando a Meta pede para esperar, o app para de falar com ela até o prazo. Os comentários vão para a fila e os toques em "Já segui" ficam gravados.
+
+Para ligar:
+
+- **Endereço**: `https://SEU-DOMINIO/api/webhooks/instagram`, sem barra no fim (com barra, a Meta recebe um redirecionamento e desiste).
+- **Campos**: `comments` e `messages`, com **Include Values** ligado.
+- **Senha de verificação**: sai do `SESSION_SECRET`, não precisa de variável nova. Para ver a sua: `node --env-file=.env.local -e 'console.log(require("crypto").createHmac("sha256",process.env.SESSION_SECRET).update("webhook:instagram").digest("base64url"))'`.
+- **Assinatura**: todo aviso vem assinado com a chave secreta do app (`META_APP_SECRET`). Sem assinatura válida, é recusado.
+- **Por conta**: cada conta conectada também precisa ligar os avisos (`POST /{conta}/subscribed_apps`). O app faz isso ao conectar e confere de hora em hora, porque a Meta desliga os avisos do direct quando o servidor passa cerca de 1 hora sem responder.
+
+Os avisos de verdade só chegam com o app **publicado** na Meta e com acesso avançado a comentários e mensagens.
+
 ## Próximas fases
 
-1. **Gatilhos**: comentário com palavra-chave → direct privado + resposta pública. Os comentários são lidos a cada minuto, porque os webhooks de comentário exigem acesso avançado.
-2. **Agenda**: upload no Supabase Storage, container + publish, agendador próprio.
-3. **Dados**: insights diários por post e por conta.
-4. **Aprovação na Meta** (em paralelo): verificação do negócio, App Review, modo Live e webhooks em tempo real.
+Gatilhos, Agenda, Dados e a aprovação na Meta (dezembro de 2026) já saíram do papel. Faltam:
+
+1. **Capturar e-mail no direct** e **palavra-chave no direct**: os dois modelos marcados como "Em breve".
+2. **Outras contas**: hoje só entram as de `ALLOWED_IG_USERNAMES`.

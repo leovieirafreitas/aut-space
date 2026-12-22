@@ -126,9 +126,8 @@ async function Content({
         )}
         {query.verificado === "1" && (
           <Notice tone={Number(query.falhas) > 0 ? "warn" : "ok"} icon="refresh">
-            {query.ocupado === "1"
-              ? "O fluxo já estava sendo lido. Confira de novo em alguns segundos."
-              : `Verificado agora: ${query.novos} comentário(s) novo(s) com a palavra, ${query.enviados} direct(s) enviado(s), ${query.falhas} falha(s).`}
+            Verificado agora: {query.novos} comentário(s) novo(s) com a palavra, {query.enviados} direct(s) enviado(s),{" "}
+            {query.falhas} falha(s).
           </Notice>
         )}
         {query.verificado === "erro" && (
@@ -241,7 +240,9 @@ const DM_LABELS: Record<string, { label: string; tone: string }> = {
 };
 
 function RunRow({ run }: { run: Run }) {
-  const dm = DM_LABELS[run.dmStatus] ?? { label: run.dmStatus, tone: "" };
+  // Esperando para receber: o texto é o motivo da espera, não um erro.
+  const waiting = run.dmStatus === "pending" && run.dmError !== null;
+  const dm = waiting ? { label: "na fila", tone: "" } : (DM_LABELS[run.dmStatus] ?? { label: run.dmStatus, tone: "" });
   return (
     <li className="grid gap-2 px-5 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4">
       <div className="min-w-0">
@@ -254,7 +255,7 @@ function RunRow({ run }: { run: Run }) {
           {run.keyword ? ` · palavra “${run.keyword}”` : ""}
         </p>
         {(run.dmError || run.replyError) && (
-          <p className="mt-1.5 text-xs break-words text-err">{run.dmError ?? run.replyError}</p>
+          <p className={`mt-1.5 text-xs break-words ${waiting ? "text-fg-3" : "text-err"}`}>{run.dmError ?? run.replyError}</p>
         )}
       </div>
       <div className="flex flex-wrap items-start gap-1.5 sm:justify-end">
