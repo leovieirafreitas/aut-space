@@ -81,13 +81,6 @@ export const env = {
     const passwordHash = process.env.REVIEWER_PASSWORD_HASH?.trim();
     return email && passwordHash ? { email, passwordHash } : null;
   },
-  /** @ que podem ser conectados, em minúsculas e sem @. */
-  get allowedUsernames(): string[] {
-    return (process.env.ALLOWED_IG_USERNAMES ?? "")
-      .split(",")
-      .map((u) => u.trim().replace(/^@/, "").toLowerCase())
-      .filter(Boolean);
-  },
 };
 
 export function instagramRedirectUri() {

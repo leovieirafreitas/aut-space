@@ -2,6 +2,7 @@ import { NextResponse, connection, type NextRequest } from "next/server";
 import { cookiesAreSecure } from "@/lib/env";
 import { randomToken } from "@/lib/crypto";
 import { buildAuthorizeUrl } from "@/lib/instagram";
+import { goTo } from "@/lib/redirect";
 import { OAUTH_STATE_COOKIE, SESSION_COOKIE, unsealSession } from "@/lib/session";
 
 /**
@@ -12,7 +13,7 @@ export async function GET(request: NextRequest) {
   // Sempre na hora da requisição: cada login tem o seu state.
   await connection();
   if (!unsealSession(request.cookies.get(SESSION_COOKIE)?.value)) {
-    return NextResponse.redirect(new URL("/entrar", request.url));
+    return goTo("/entrar");
   }
   const state = randomToken();
 
@@ -21,7 +22,7 @@ export async function GET(request: NextRequest) {
     authorizeUrl = buildAuthorizeUrl({ state });
   } catch (err) {
     console.error("[auth] configuração incompleta:", err instanceof Error ? err.message : err);
-    return NextResponse.redirect(new URL("/contas?erro=config", request.url));
+    return goTo("/contas?erro=config");
   }
 
   const response = NextResponse.redirect(authorizeUrl);

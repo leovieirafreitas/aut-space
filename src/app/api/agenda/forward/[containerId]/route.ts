@@ -1,8 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { db } from "@/lib/db";
-import { decryptSecret } from "@/lib/crypto";
+import { accountAccess, listAccounts } from "@/lib/accounts";
 import { env } from "@/lib/env";
 import { forwardStoredVideo } from "@/lib/instagram";
+import { runAsOwner } from "@/lib/owner";
+import { isSameSite } from "@/lib/redirect";
 import { SESSION_COOKIE, unsealSession } from "@/lib/session";
 import { verifyUploadTicket } from "@/lib/upload-ticket";
 
@@ -26,12 +28,13 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
   if (!hasSession && !hasTicket) {
     return NextResponse.json({ error: "Sem permissão: sessão expirada ou bilhete de envio inválido." }, { status: 401 });
   }
-  const origin = request.headers.get("origin");
-  if (!hasTicket && origin && origin !== request.nextUrl.origin) {
+  if (!hasTicket && !isSameSite(request)) {
     return NextResponse.json({ error: "Origem não permitida." }, { status: 403 });
   }
 
-  const body = (await request.json().catch(() => null)) as { parts?: unknown; size?: unknown; partSize?: unknown } | null;
+  const body = (await request.json().catch(() => null)) as
+    | { accountId?: unknown; parts?: unknown; size?: unknown; partSize?: unknown }
+    | null;
   const parts = Array.isArray(body?.parts) ? (body.parts as unknown[]).filter((p): p is string => typeof p === "string") : [];
   const size = Number(body?.size);
   const partSize = Number(body?.partSize);
@@ -49,20 +52,18 @@ export async function POST(request: NextRequest, ctx: RouteContext<"/api/agenda/
     parts.every((p) => p.startsWith(bucket) && !p.includes(".."));
   if (!valid) return NextResponse.json({ error: "Pedido inválido." }, { status: 400 });
 
-  const { data: account } = await db()
-    .from("accounts")
-    .select("access_token_enc")
-    .eq("owner", session?.owner ?? "admin") // o bilhete do MCP é do login principal
-    .neq("status", "expired")
-    .order("connected_at", { ascending: true })
-    .limit(1)
-    .maybeSingle<{ access_token_enc: string }>();
-  if (!account) return NextResponse.json({ error: "Nenhuma conta do Instagram conectada." }, { status: 400 });
+  // O vídeo só entra no container com o acesso da conta que criou o container. O bilhete do MCP é do login principal.
+  const access = await runAsOwner(session?.owner ?? "admin", async () => {
+    const id = typeof body?.accountId === "string" ? body.accountId : (await listAccounts()).find((a) => a.status !== "expired")?.id;
+    if (!id) throw new Error("Nenhuma conta do Instagram conectada.");
+    return accountAccess(id);
+  }).catch((err) => (err instanceof Error ? err.message : "Conta não encontrada."));
+  if (typeof access === "string") return NextResponse.json({ error: access }, { status: 400 });
 
   const startedAt = Date.now();
   try {
     const result = await forwardStoredVideo(
-      decryptSecret(account.access_token_enc),
+      access.token,
       containerId,
       parts,
       partSize,

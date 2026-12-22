@@ -5,6 +5,7 @@ import { Icon } from "@/components/icons";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { MediaThumb } from "@/components/media-thumb";
+import { currentAccount } from "@/lib/accounts";
 import { requireSession } from "@/lib/auth";
 import { applyAccountTimeZone } from "@/lib/timezone";
 import { countAutomations, listAutomations } from "@/lib/automations";
@@ -12,6 +13,8 @@ import { getTemplate } from "@/lib/templates";
 import { archiveFlowAction, deleteFlowAction, toggleFlowAction, unarchiveFlowAction } from "./actions";
 
 export const metadata: Metadata = { title: "Posts e Reels" };
+
+const full = new Intl.NumberFormat("pt-BR");
 
 export default function FlowsPage(props: PageProps<"/fluxos">) {
   return (
@@ -38,7 +41,10 @@ async function FlowList({ searchParams }: { searchParams: PageProps<"/fluxos">["
   await applyAccountTimeZone();
   const query = await searchParams;
   const archived = query.aba === "arquivados";
-  const [flows, counts] = await Promise.all([listAutomations({ archived }), countAutomations()]);
+  const account = await currentAccount();
+  const [flows, counts] = account
+    ? await Promise.all([listAutomations([account.id], { archived }), countAutomations([account.id])])
+    : [[], { active: 0, archived: 0 }];
 
   return (
     <>
@@ -108,7 +114,7 @@ async function FlowList({ searchParams }: { searchParams: PageProps<"/fluxos">["
                       <span className="text-fg-2">{flow.mediaType === "STORY" ? "Respostas aos stories" : "1 post"}</span>
                     )}
                   </td>
-                  <td className="text-right font-medium tabular-nums">{flow.stats.sent}</td>
+                  <td className="text-right font-medium tabular-nums">{full.format(flow.sent)}</td>
                   <td>
                     {archived ? (
                       <span className="status">Arquivado</span>

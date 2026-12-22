@@ -1,6 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { accountAccess } from "@/lib/accounts";
 import { requireSession } from "@/lib/auth";
 import {
   cancelScheduledPost,
@@ -14,10 +15,7 @@ import {
   type NewPost,
   type PostKind,
 } from "@/lib/agenda";
-import { db } from "@/lib/db";
-import { decryptSecret } from "@/lib/crypto";
 import { createMediaContainer, getContainerStatus } from "@/lib/instagram";
-import { currentOwner } from "@/lib/owner";
 
 export async function cancelPostAction(formData: FormData) {
   await requireSession();
@@ -25,26 +23,14 @@ export async function cancelPostAction(formData: FormData) {
   redirect(`/agenda?${ok ? "cancelado=1" : "erro=cancelar"}`);
 }
 
-/** Exclui um post do histórico, ou todos os cancelados quando vem `todos=cancelados`. */
+/** Exclui um post do histórico, ou todos os cancelados da conta que vem em `cancelados`. */
 export async function deletePostAction(formData: FormData) {
   await requireSession();
-  const account = await firstAccount();
-  const all = formData.get("todos") === "cancelados";
-  const removed = await deleteResolvedPosts(account.id, all ? undefined : String(formData.get("id") ?? ""));
+  const canceledOf = formData.get("cancelados");
+  const removed = await deleteResolvedPosts(
+    typeof canceledOf === "string" ? { canceledOf } : { id: String(formData.get("id") ?? "") },
+  );
   redirect(`/agenda?excluidos=${removed}`);
-}
-
-async function firstAccount() {
-  const { data } = await db()
-    .from("accounts")
-    .select("id, ig_user_id, access_token_enc")
-    .eq("owner", await currentOwner())
-    .neq("status", "expired")
-    .order("connected_at", { ascending: true })
-    .limit(1)
-    .maybeSingle<{ id: string; ig_user_id: string; access_token_enc: string }>();
-  if (!data) throw new Error("Nenhuma conta do Instagram conectada.");
-  return data;
 }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : "Algo deu errado.");
@@ -53,6 +39,7 @@ export type Result<T> = ({ ok: true } & T) | { ok: false; error: string };
 
 /** 1º passo do envio direto: cria na Meta o container do Reel que vai receber o vídeo. */
 export async function startReelUploadAction(
+  accountId: string,
   caption: string,
   shareToFeed: boolean,
   coverUrl?: string | null,
@@ -60,8 +47,8 @@ export async function startReelUploadAction(
   await requireSession();
   try {
     if (caption.length > 2200) return { ok: false, error: "A legenda pode ter até 2.200 caracteres." };
-    const account = await firstAccount();
-    const containerId = await createMediaContainer(decryptSecret(account.access_token_enc), account.ig_user_id, {
+    const account = await accountAccess(accountId);
+    const containerId = await createMediaContainer(account.token, account.igUserId, {
       media_type: "REELS",
       upload_type: "resumable",
       caption,
@@ -86,6 +73,8 @@ export async function createUploadTargetAction(mime: string, size: number): Prom
 }
 
 export type PostDraft = {
+  /** A conta que estava aberta quando a pessoa começou o post, mesmo que ela troque de conta em outra aba. */
+  accountId: string;
   kind: PostKind;
   caption: string;
   /** ISO, ou null para publicar agora. */
@@ -105,11 +94,11 @@ export type PostDraft = {
 export async function createPostAction(draft: PostDraft): Promise<Result<{ id: string }>> {
   await requireSession();
   try {
-    const account = await firstAccount();
+    const account = await accountAccess(draft.accountId);
     const scheduledAt = draft.scheduledAt ? new Date(draft.scheduledAt) : null;
     if (draft.containerId) {
       if (!/^\d{5,30}$/.test(draft.containerId)) return { ok: false, error: "Envio inválido." };
-      const status = await getContainerStatus(decryptSecret(account.access_token_enc), draft.containerId);
+      const status = await getContainerStatus(account.token, draft.containerId);
       if (status.code === "ERROR" || status.code === "EXPIRED") {
         return { ok: false, error: `A Meta recusou o vídeo: ${status.detail ?? status.code}` };
       }
@@ -150,9 +139,8 @@ export async function updatePostAction(input: {
 }): Promise<Result<object>> {
   await requireSession();
   try {
-    const account = await firstAccount();
     if (input.coverUrl && !isOurUrl(input.coverUrl)) return { ok: false, error: "Capa inválida." };
-    await updateScheduledPost(account.id, input.id, {
+    await updateScheduledPost(input.id, {
       caption: input.caption,
       scheduledAt: input.scheduledAt ? new Date(input.scheduledAt) : null,
       coverUrl: input.coverUrl,

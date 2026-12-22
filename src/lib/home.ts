@@ -1,9 +1,10 @@
 import "server-only";
+import type { Account } from "./accounts";
 import { db } from "./db";
-import { ownedAccountIds } from "./owner";
-import { getAccountTimeZone, monthStart } from "./timezone";
+import { remember } from "./memory";
+import { accountZone, monthStart } from "./timezone";
 
-/* Início: resumo do mês e atividade recente das automações, tudo do nosso banco (abre na hora). */
+/* Início: resumo do mês e atividade recente das automações de uma conta, tudo do nosso banco (abre na hora). */
 
 export type ActivityItem = {
   at: string;
@@ -32,26 +33,36 @@ type RunRow = {
   automations: { name: string } | null;
 };
 
-export async function loadHome(): Promise<HomeSummary> {
-  const since = monthStart(await getAccountTimeZone()).toISOString();
+type StoredActivity = Omit<ActivityItem, "agoMs">;
+
+const HOME_TABLES = ["automation_runs", "followups", "follow_gates", "contacts", "automations"];
+
+export async function loadHome(account: Pick<Account, "id" | "timezone">): Promise<HomeSummary> {
+  const since = monthStart(accountZone(account)).toISOString();
+  const home = await remember(`início ${account.id} ${since}`, HOME_TABLES, () => queryHome(account.id, since));
+  // "Há 5 min" é calculado na hora de mostrar, não quando foi guardado.
+  const now = Date.now();
+  return { ...home, activity: home.activity.map((a) => ({ ...a, agoMs: now - new Date(a.at).getTime() })) };
+}
+
+async function queryHome(accountId: string, since: string): Promise<Omit<HomeSummary, "activity"> & { activity: StoredActivity[] }> {
   const head = { count: "exact" as const, head: true };
-  const ids = await ownedAccountIds();
   const [sentRuns, sentFollowups, contacts, flows, runs, gates, followups] = await Promise.all([
-    db().from("automation_runs").select("id", head).in("account_id", ids).eq("dm_status", "sent").gte("updated_at", since),
-    db().from("followups").select("id", head).in("account_id", ids).eq("status", "sent").gte("sent_at", since),
-    db().from("contacts").select("id", head).in("account_id", ids),
-    db().from("automations").select("active").in("account_id", ids).is("archived_at", null).returns<{ active: boolean }[]>(),
+    db().from("automation_runs").select("id", head).eq("account_id", accountId).eq("dm_status", "sent").gte("updated_at", since),
+    db().from("followups").select("id", head).eq("account_id", accountId).eq("status", "sent").gte("sent_at", since),
+    db().from("contacts").select("id", head).eq("account_id", accountId),
+    db().from("automations").select("active").eq("account_id", accountId).is("archived_at", null).returns<{ active: boolean }[]>(),
     db()
       .from("automation_runs")
       .select("automation_id, commenter_username, dm_status, created_at, updated_at, automations(name)")
-      .in("account_id", ids)
+      .eq("account_id", accountId)
       .order("created_at", { ascending: false })
       .limit(12)
       .returns<RunRow[]>(),
     db()
       .from("follow_gates")
       .select("automation_id, commenter_username, delivered_at, automations(name)")
-      .in("account_id", ids)
+      .eq("account_id", accountId)
       .eq("status", "delivered")
       .order("delivered_at", { ascending: false })
       .limit(6)
@@ -59,14 +70,18 @@ export async function loadHome(): Promise<HomeSummary> {
     db()
       .from("followups")
       .select("automation_id, commenter_username, sent_at, automations(name)")
-      .in("account_id", ids)
+      .eq("account_id", accountId)
       .eq("status", "sent")
       .order("sent_at", { ascending: false })
       .limit(6)
       .returns<{ automation_id: string; commenter_username: string | null; sent_at: string; automations: { name: string } | null }[]>(),
   ]);
 
-  const activity: Omit<ActivityItem, "agoMs">[] = [];
+  // Uma consulta que falhou não pode virar um zero guardado na memória.
+  const failed = [sentRuns, sentFollowups, contacts, flows, runs, gates, followups].find((r) => r.error);
+  if (failed) throw new Error(`Supabase: ${failed.error!.message || `erro ${failed.status}`}`);
+
+  const activity: StoredActivity[] = [];
   for (const r of runs.data ?? []) {
     const base = { who: r.commenter_username, flow: r.automations?.name ?? null, flowId: r.automation_id };
     activity.push({ ...base, at: r.created_at, kind: "comment" });
@@ -94,6 +109,6 @@ export async function loadHome(): Promise<HomeSummary> {
     contacts: contacts.count ?? 0,
     activeFlows: list.filter((f) => f.active).length,
     pausedFlows: list.filter((f) => !f.active).length,
-    activity: activity.slice(0, 10).map((a) => ({ ...a, agoMs: Date.now() - new Date(a.at).getTime() })),
+    activity: activity.slice(0, 10),
   };
 }

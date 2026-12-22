@@ -34,10 +34,9 @@ async function Content({
   await applyAccountTimeZone();
   const [{ id }, query] = await Promise.all([params, searchParams]);
   if (!/^[0-9a-f-]{36}$/i.test(id)) notFound();
-  const automation = await getAutomation(id);
+  const [automation, runs, gates] = await Promise.all([getAutomation(id), listRuns(id), listGates(id)]);
   if (!automation) notFound();
   const isGate = automation.template === "follow_gate" || automation.template === "gift_followers";
-  const [runs, gates] = await Promise.all([listRuns(id), isGate ? listGates(id) : Promise.resolve([] as Gate[])]);
 
   const sent = runs.filter((r) => r.dmStatus === "sent").length;
   const failed = runs.filter((r) => r.dmStatus === "failed").length;

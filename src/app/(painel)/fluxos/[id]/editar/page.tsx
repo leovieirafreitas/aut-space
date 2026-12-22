@@ -32,7 +32,7 @@ async function Content({ params }: { params: PageProps<"/fluxos/[id]/editar">["p
   let media: Awaited<ReturnType<typeof listAccountMedia>> = [];
   let mediaError: string | null = null;
   try {
-    media = await listAccountMedia(account.id, account.igUserId);
+    media = await listAccountMedia(account.id);
   } catch (err) {
     mediaError = err instanceof Error ? err.message : "erro desconhecido";
   }

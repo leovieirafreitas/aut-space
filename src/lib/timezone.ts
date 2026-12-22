@@ -1,6 +1,7 @@
 import "server-only";
+import { currentAccount } from "./accounts";
 import { db } from "./db";
-import { currentOwner, ownerOrNull } from "./owner";
+import { currentOwner } from "./owner";
 import { setRequestTimeZone } from "./format";
 
 export const DEFAULT_TIME_ZONE = "America/Sao_Paulo";
@@ -14,23 +15,15 @@ export function isValidTimeZone(tz: string): boolean {
   }
 }
 
-/** Fuso salvo na conta (vem do navegador de quem usa o painel). */
-export async function getAccountTimeZone(): Promise<string> {
-  // No painel, o fuso da conta de quem entrou. Sem sessão (rotinas internas), o da primeira conta.
-  const owner = await ownerOrNull();
-  let query = db().from("accounts").select("timezone").neq("status", "expired");
-  if (owner) query = query.eq("owner", owner);
-  const { data } = await query
-    .order("connected_at", { ascending: true })
-    .limit(1)
-    .maybeSingle<{ timezone: string | null }>();
-  const tz = data?.timezone ?? DEFAULT_TIME_ZONE;
+/** Fuso salvo numa conta (vem do navegador de quem usa o painel). */
+export function accountZone(account: { timezone: string | null } | null): string {
+  const tz = account?.timezone ?? DEFAULT_TIME_ZONE;
   return isValidTimeZone(tz) ? tz : DEFAULT_TIME_ZONE;
 }
 
 /** Páginas chamam isto antes de mostrar datas: os formatadores passam a usar o fuso da conta nesta requisição. */
 export async function applyAccountTimeZone(): Promise<string> {
-  const tz = await getAccountTimeZone();
+  const tz = accountZone(await currentAccount());
   setRequestTimeZone(tz);
   return tz;
 }

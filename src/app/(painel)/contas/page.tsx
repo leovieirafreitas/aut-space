@@ -6,9 +6,10 @@ import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { getSession } from "@/lib/session";
 import { applyAccountTimeZone } from "@/lib/timezone";
-import { listAccounts, type Account } from "@/lib/accounts";
+import { currentAccount, listAccounts, MAX_ACCOUNTS, type Account } from "@/lib/accounts";
 import { INSTAGRAM_PERMISSIONS, type InstagramPermission } from "@/lib/instagram";
 import { daysUntil, formatCount, formatDate } from "@/lib/format";
+import { chooseAccountAction } from "../account-action";
 
 export const metadata: Metadata = { title: "Contas" };
 
@@ -20,12 +21,19 @@ const CONNECT_ERRORS: Record<string, string> = {
   troca:
     "Não deu para trocar o código pelo token. Confira o App ID, a chave secreta, o ID da configuração e a URL de retorno no painel da Meta.",
   sem_conta: "Nenhuma conta do Instagram foi compartilhada no login. Conecte de novo e marque as contas.",
-  nao_permitida: "Nenhuma das contas escolhidas está na lista de contas que podem entrar (ALLOWED_IG_USERNAMES).",
   banco: "O Instagram deixou entrar, mas a conta não foi salva no Supabase. A migration já rodou?",
   outro_login: "Essa conta do Instagram já está conectada em outro login do Aut Space.",
   config: "Falta configurar o app. Preencha o .env.local seguindo o README.",
 };
 
+/** Marcou no login da Meta mais contas novas do que cabem. */
+function limitMessage(added: number, free: number) {
+  if (free <= 0) return `O limite é de ${MAX_ACCOUNTS} contas e todas as vagas estão ocupadas. Nenhuma conta nova foi conectada.`;
+  return (
+    `Você marcou ${added} contas novas, mas só ${free === 1 ? "cabe mais 1" : `cabem mais ${free}`} (o limite é ${MAX_ACCOUNTS}). ` +
+    "Nenhuma nova foi conectada: conecte de novo e marque só as que você quer usar aqui."
+  );
+}
 
 export default function AccountsPage(props: PageProps<"/contas">) {
   return (
@@ -34,10 +42,9 @@ export default function AccountsPage(props: PageProps<"/contas">) {
         title="Contas"
         description="As contas entram pelo login oficial da Meta. O token da sua empresa fica criptografado e é conferido todo dia."
         actions={
-          <a href="/api/auth/instagram" className="btn">
-            <Icon name="plus" />
-            Conectar contas
-          </a>
+          <Suspense fallback={<div className="h-9" />}>
+            <ConnectMore />
+          </Suspense>
         }
       />
       <Suspense fallback={<AccountsSkeleton />}>
@@ -47,13 +54,33 @@ export default function AccountsPage(props: PageProps<"/contas">) {
   );
 }
 
+/** Quantas contas já entraram e o botão para mais uma, enquanto couber. */
+async function ConnectMore() {
+  if (!(await getSession())) return null;
+  const count = (await listAccounts().catch(() => [])).length;
+  return (
+    <>
+      <span className="text-[13px] tabular-nums text-fg-3">
+        {count} de {MAX_ACCOUNTS} contas
+      </span>
+      {count > 0 && count < MAX_ACCOUNTS && (
+        <a href="/api/auth/instagram" className="btn btn-solid">
+          <Icon name="plus" />
+          Conectar outra conta
+        </a>
+      )}
+    </>
+  );
+}
+
 async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["searchParams"] }) {
   const session = await getSession();
   if (!session) redirect("/entrar");
   await applyAccountTimeZone();
 
-  const { conectada, erro } = await searchParams;
-  const connectError = typeof erro === "string" ? CONNECT_ERRORS[erro] : undefined;
+  const { conectada, erro, novas, vagas } = await searchParams;
+  const connectError =
+    erro === "limite" ? limitMessage(Number(novas) || 0, Number(vagas) || 0) : typeof erro === "string" ? CONNECT_ERRORS[erro] : undefined;
   const connectedNow = Number(conectada) || 0;
 
   const result = await loadAccounts();
@@ -65,6 +92,7 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
     );
   }
   const { accounts, now } = result;
+  const openId = (await currentAccount())?.id;
 
   return (
     <>
@@ -89,13 +117,21 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
           </a>
         </div>
       ) : (
-        <ul className="grid gap-4 lg:grid-cols-2">
-          {accounts.map((account) => (
-            <li key={account.id}>
-              <AccountCard account={account} now={now} isYou={false} />
-            </li>
-          ))}
-        </ul>
+        <>
+          <ul className="grid gap-4 lg:grid-cols-2">
+            {accounts.map((account) => (
+              <li key={account.id}>
+                <AccountCard account={account} now={now} isOpen={account.id === openId} />
+              </li>
+            ))}
+          </ul>
+          <p className="mt-5 max-w-[80ch] text-[13px] text-fg-3">
+            {accounts.length < MAX_ACCOUNTS
+              ? `Dá para ter até ${MAX_ACCOUNTS} contas. Ao conectar mais uma, na tela da Meta deixe marcadas também as que já estão aqui. A conta nova precisa ser profissional (Comercial ou Criador de conteúdo). `
+              : `Você chegou ao limite de ${MAX_ACCOUNTS} contas. `}
+            As automações rodam em todas ao mesmo tempo; a conta aberta só muda o que as telas mostram.
+          </p>
+        </>
       )}
     </>
   );
@@ -157,7 +193,7 @@ function TokenStatus({ account, now }: { account: Account; now: number }) {
   );
 }
 
-function AccountCard({ account, now, isYou }: { account: Account; now: number; isYou: boolean }) {
+function AccountCard({ account, now, isOpen }: { account: Account; now: number; isOpen: boolean }) {
   const missing = INSTAGRAM_PERMISSIONS.filter((p) => !account.permissions.includes(p));
   const needsReconnect =
     account.status !== "active" ||
@@ -182,7 +218,7 @@ function AccountCard({ account, now, isYou }: { account: Account; now: number; i
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="truncate text-[16px]">@{account.username}</h2>
             {account.accountType && <span className="tag">{accountTypeLabel(account.accountType)}</span>}
-            {isYou && <span className="status status-info">você</span>}
+            {isOpen && <span className="status status-info">Aberta no painel</span>}
           </div>
           {account.name && <p className="truncate text-sm text-fg-3">{account.name}</p>}
         </div>
@@ -216,12 +252,23 @@ function AccountCard({ account, now, isYou }: { account: Account; now: number; i
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3.5">
         <span className="text-[12px] text-fg-3">conectada em {formatDate(account.connectedAt)}</span>
-        {needsReconnect && (
-          <a href="/api/auth/instagram" className="btn btn-sm">
-            <Icon name="refresh" />
-            Reconectar
-          </a>
-        )}
+        <div className="flex flex-wrap gap-2">
+          {needsReconnect && (
+            <a href="/api/auth/instagram" className="btn btn-sm">
+              <Icon name="refresh" />
+              Reconectar
+            </a>
+          )}
+          {!isOpen && (
+            <form action={chooseAccountAction}>
+              <input type="hidden" name="conta" value={account.id} />
+              <input type="hidden" name="de" value="/inicio" />
+              <button type="submit" className="btn btn-sm">
+                Abrir esta conta
+              </button>
+            </form>
+          )}
+        </div>
       </div>
     </article>
   );

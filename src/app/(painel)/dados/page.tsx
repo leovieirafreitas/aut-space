@@ -6,10 +6,10 @@ import { Icon } from "@/components/icons";
 import { MediaThumb } from "@/components/media-thumb";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
+import { currentAccount } from "@/lib/accounts";
 import { requireSession } from "@/lib/auth";
 import { applyAccountTimeZone } from "@/lib/timezone";
 import { formatDateTime } from "@/lib/format";
-import { currentOwner } from "@/lib/owner";
 import { getStoredDashboard, refreshDashboards, type AccountTotals, type Period, type PostStats } from "@/lib/insights";
 import { DailyBars } from "./charts";
 import { RefreshButton } from "./refresh-button";
@@ -66,33 +66,35 @@ async function Content({ searchParams }: { searchParams: PageProps<"/dados">["se
   const params = await searchParams;
   const period: Period = params.dias === "30" ? 30 : 7;
   const sort: SortKey = typeof params.ordem === "string" && params.ordem in SORTS ? (params.ordem as SortKey) : "interacoes";
-  const data = await getStoredDashboard(period);
+  const account = await currentAccount();
+  const data = account && (await getStoredDashboard(account.id, period));
 
   if (!data) {
     return (
       <div className="card grid place-items-center gap-2 px-6 py-14 text-center">
         <Icon name="chart" className="size-7 text-fg-3" />
-        <p className="font-medium">Os dados ainda não foram buscados</p>
+        <p className="font-medium">{account ? `Os dados de @${account.username} ainda não foram buscados` : "Nenhum Instagram conectado"}</p>
         <p className="max-w-[46ch] text-[13.5px] text-fg-3">
           A primeira busca na Meta leva alguns segundos. Depois disso a tela abre na hora e se atualiza sozinha.
         </p>
         <div className="mt-2">
-          <RefreshButton label="Buscar dados agora" />
+          {account ? (
+            <RefreshButton label="Buscar dados agora" />
+          ) : (
+            <Link href="/contas" className="btn btn-solid">
+              Conectar
+            </Link>
+          )}
         </div>
-        <Link href="/contas" className="mt-1 text-[12.5px] text-fg-3 hover:text-fg">
-          Ainda não conectou o Instagram? Conectar
-        </Link>
       </div>
     );
   }
 
   const age = data.ageMs;
-  if (age > STALE_MS) {
-    // Depois da resposta não dá para ler o cookie: o dono vai junto.
-    const owner = await currentOwner();
+  if (age > STALE_MS && account.status !== "expired") {
     after(async () => {
       try {
-        await refreshDashboards({ owner });
+        await refreshDashboards({ accountId: account.id });
       } catch (err) {
         console.error("[dados] atualização automática:", err instanceof Error ? err.message : err);
       }

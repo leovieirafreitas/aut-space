@@ -1,7 +1,6 @@
 import "server-only";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { cache } from "react";
-import { db } from "./db";
 import { getSession, type Owner } from "./session";
 
 /*
@@ -11,6 +10,7 @@ import { getSession, type Owner } from "./session";
 
   Quem chama sem sessão de navegador (o servidor MCP, autenticado pela chave) declara o dono com runAsOwner.
   O motor e os crons não usam estas funções: eles trabalham com todas as contas.
+  Quais são as contas do dono, e qual delas está aberta no painel: ver accounts.ts.
 */
 
 const forcedOwner = new AsyncLocalStorage<Owner>();
@@ -32,21 +32,4 @@ export async function currentOwner(): Promise<Owner> {
   const owner = await ownerOrNull();
   if (!owner) throw new Error("Sem sessão: não dá para saber de quem são os dados.");
   return owner;
-}
-
-/** Nenhuma conta tem este id: serve de filtro quando o dono ainda não conectou conta nenhuma. */
-const NO_ACCOUNT = "00000000-0000-0000-0000-000000000000";
-
-/** IDs das contas do dono atual. Nunca vem vazia, para o filtro .in() não liberar nem quebrar a consulta. */
-export const ownedAccountIds = cache(async (): Promise<string[]> => {
-  const owner = await currentOwner();
-  const { data, error } = await db().from("accounts").select("id").eq("owner", owner).returns<{ id: string }[]>();
-  if (error) throw new Error(`Supabase: ${error.message}`);
-  const ids = (data ?? []).map((row) => row.id);
-  return ids.length > 0 ? ids : [NO_ACCOUNT];
-});
-
-/** true se a conta é do dono atual. */
-export async function ownsAccount(accountId: string): Promise<boolean> {
-  return (await ownedAccountIds()).includes(accountId);
 }

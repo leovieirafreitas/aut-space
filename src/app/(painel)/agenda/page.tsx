@@ -5,14 +5,13 @@ import { Icon } from "@/components/icons";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { listScheduledPosts, type ScheduledPost } from "@/lib/agenda";
+import { currentAccount } from "@/lib/accounts";
 import { requireSession } from "@/lib/auth";
 import { applyAccountTimeZone } from "@/lib/timezone";
-import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
 import { cancelPostAction, deletePostAction } from "./actions";
 import { PostLink } from "./copy-link";
 import { PostPreview } from "./post-preview";
-import { currentOwner } from "@/lib/owner";
 
 export const metadata: Metadata = { title: "Agenda" };
 
@@ -49,18 +48,8 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
   await requireSession();
   const tz = await applyAccountTimeZone();
   const tzLabel = `horário de ${tz.split("/").pop()!.replace(/_/g, " ")}`;
-  const [params, account] = await Promise.all([
-    searchParams,
-    db()
-      .from("accounts")
-      .select("id")
-      .eq("owner", await currentOwner())
-      .neq("status", "expired")
-      .order("connected_at", { ascending: true })
-      .limit(1)
-      .maybeSingle<{ id: string }>(),
-  ]);
-  const posts = account.data ? await listScheduledPosts(account.data.id, 50) : [];
+  const [params, account] = await Promise.all([searchParams, currentAccount()]);
+  const posts = account ? await listScheduledPosts(account.id, 50) : [];
   const upcoming = posts.filter((p) => p.status === "scheduled" || p.status === "publishing");
   const history = posts.filter((p) => p.status !== "scheduled" && p.status !== "publishing");
 
@@ -120,9 +109,9 @@ async function Content({ searchParams }: { searchParams: PageProps<"/agenda">["s
         <section className="card overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3">
             <h2 className="section-title">Histórico</h2>
-            {history.some((p) => p.status === "canceled") && (
+            {account && history.some((p) => p.status === "canceled") && (
               <form action={deletePostAction}>
-                <input type="hidden" name="todos" value="cancelados" />
+                <input type="hidden" name="cancelados" value={account.id} />
                 <button type="submit" className="btn btn-ghost btn-sm btn-danger">
                   <Icon name="trash" />
                   Excluir cancelados

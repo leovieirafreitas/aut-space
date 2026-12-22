@@ -13,7 +13,7 @@ O storyboard do produto está em [`storyboard.html`](storyboard.html).
 - **Painel `/contas`**: mostra as contas conectadas, os números, o estado do token e as permissões concedidas.
 - **Design system** igual ao do storyboard: preto puro, bordas finas, Instrument Serif, Geist e Geist Mono.
 
-Só podem entrar no painel as contas listadas em `ALLOWED_IG_USERNAMES`.
+Cada login conecta até 3 contas do Instagram (`MAX_ACCOUNTS`, em `src/lib/accounts.ts`). A conta aberta no menu decide o que as telas mostram; as automações rodam em todas.
 
 ## Stack
 
@@ -92,7 +92,6 @@ O `.env.local` já vem com `META_APP_ID`, o Supabase e os segredos (`TOKEN_ENCRY
 | --- | --- |
 | `META_APP_SECRET` | Passo 1.5 |
 | `META_LOGIN_CONFIG_ID` | Passo 1.3 |
-| `ALLOWED_IG_USERNAMES` | Os @ que podem entrar, separados por vírgula, sem @ |
 
 Atenção: se o `TOKEN_ENCRYPTION_KEY` mudar, os tokens salvos não abrem mais e as contas precisam entrar de novo.
 
@@ -153,4 +152,4 @@ Os avisos de verdade só chegam com o app **publicado** na Meta e com acesso ava
 Gatilhos, Agenda, Dados e a aprovação na Meta (dezembro de 2026) já saíram do papel. Faltam:
 
 1. **Capturar e-mail no direct** e **palavra-chave no direct**: os dois modelos marcados como "Em breve".
-2. **Outras contas**: hoje só entram as de `ALLOWED_IG_USERNAMES`.
+2. **Outras contas**: até 3 por login, em Contas → Conectar outra conta.

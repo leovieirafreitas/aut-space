@@ -1,5 +1,5 @@
 import "server-only";
-import { ownsAccount } from "./owner";
+import { ownsAccount } from "./accounts";
 import { parseKeywords } from "./matching";
 import { getTemplate, STORY_MEDIA_ID } from "./templates";
 import type { NewAutomation } from "./automations";

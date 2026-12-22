@@ -1,8 +1,9 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
+import { ownedAccountIds } from "./accounts";
 import { db } from "./db";
-import { ownedAccountIds } from "./owner";
 import { parseKeywords } from "./matching";
+import { remember } from "./memory";
 import type { PostTrigger } from "./publisher";
 import { deleteR2Objects, listR2Objects, presignR2, r2Enabled, r2KeyFromUrl, r2PublicUrl, R2_MAX_BYTES } from "./r2";
 
@@ -40,6 +41,7 @@ export type NewPost = {
 
 export type ScheduledPost = {
   id: string;
+  accountId: string;
   kind: PostKind;
   caption: string | null;
   media: MediaInput[];
@@ -202,6 +204,7 @@ export async function createScheduledPost(post: NewPost): Promise<{ id: string; 
 
 type Row = {
   id: string;
+  account_id: string;
   kind: PostKind;
   caption: string | null;
   media: MediaInput[];
@@ -214,10 +217,11 @@ type Row = {
   automation_id: string | null;
 };
 
-const COLUMNS = "id, kind, caption, media, scheduled_at, status, permalink, published_at, last_error, trigger, automation_id";
+const COLUMNS = "id, account_id, kind, caption, media, scheduled_at, status, permalink, published_at, last_error, trigger, automation_id";
 
 const toPost = (r: Row): ScheduledPost => ({
   id: r.id,
+  accountId: r.account_id,
   kind: r.kind,
   caption: r.caption,
   media: (r.media ?? []).map((m) => ({
@@ -238,26 +242,28 @@ const toPost = (r: Row): ScheduledPost => ({
 
 /** Próximos (agendados e publicando) e os últimos já resolvidos. */
 export async function listScheduledPosts(accountId: string, limit = 30): Promise<ScheduledPost[]> {
-  const [pending, done] = await Promise.all([
-    db()
-      .from("scheduled_posts")
-      .select(COLUMNS)
-      .eq("account_id", accountId)
-      .in("status", ["scheduled", "publishing"])
-      .order("scheduled_at", { ascending: true })
-      .limit(limit)
-      .returns<Row[]>(),
-    db()
-      .from("scheduled_posts")
-      .select(COLUMNS)
-      .eq("account_id", accountId)
-      .in("status", ["published", "failed", "canceled"])
-      .order("scheduled_at", { ascending: false })
-      .limit(limit)
-      .returns<Row[]>(),
-  ]);
-  if (pending.error || done.error) throw new Error(`Supabase: ${(pending.error ?? done.error)!.message}`);
-  return [...(pending.data ?? []), ...(done.data ?? [])].map(toPost);
+  return remember(`agenda ${accountId} ${limit}`, ["scheduled_posts", "automations"], async () => {
+    const [pending, done] = await Promise.all([
+      db()
+        .from("scheduled_posts")
+        .select(COLUMNS)
+        .eq("account_id", accountId)
+        .in("status", ["scheduled", "publishing"])
+        .order("scheduled_at", { ascending: true })
+        .limit(limit)
+        .returns<Row[]>(),
+      db()
+        .from("scheduled_posts")
+        .select(COLUMNS)
+        .eq("account_id", accountId)
+        .in("status", ["published", "failed", "canceled"])
+        .order("scheduled_at", { ascending: false })
+        .limit(limit)
+        .returns<Row[]>(),
+    ]);
+    if (pending.error || done.error) throw new Error(`Supabase: ${(pending.error ?? done.error)!.message}`);
+    return [...(pending.data ?? []), ...(done.data ?? [])].map(toPost);
+  });
 }
 
 /** Caminho do arquivo dentro do nosso armazenamento, ou null se o endereço é de fora. */
@@ -453,12 +459,15 @@ export async function createUploadTarget(
 }
 
 /**
- * Exclui do histórico posts já resolvidos (cancelados, com falha ou publicados) e apaga a capa guardada.
- * Sem `id`, exclui todos os cancelados. Nunca mexe em post que ainda vai sair nem no que já está no Instagram.
+ * Exclui do histórico um post já resolvido (cancelado, com falha ou publicado) ou todos os cancelados de uma conta,
+ * e apaga a capa guardada. Nunca mexe em post que ainda vai sair nem no que já está no Instagram.
  */
-export async function deleteResolvedPosts(accountId: string, id?: string): Promise<number> {
-  let query = db().from("scheduled_posts").delete().eq("account_id", accountId);
-  query = id ? query.eq("id", id).in("status", ["canceled", "failed", "published"]) : query.eq("status", "canceled");
+export async function deleteResolvedPosts(which: { id: string } | { canceledOf: string }): Promise<number> {
+  const owned = db().from("scheduled_posts").delete().in("account_id", await ownedAccountIds());
+  const query =
+    "id" in which
+      ? owned.eq("id", which.id).in("status", ["canceled", "failed", "published"])
+      : owned.eq("account_id", which.canceledOf).eq("status", "canceled");
   const { data, error } = await query.select("media");
   if (error) throw new Error(`Supabase: ${error.message}`);
   const posters: (string | null | undefined)[] = [];
@@ -470,9 +479,15 @@ export async function deleteResolvedPosts(accountId: string, id?: string): Promi
   return (data ?? []).length;
 }
 
-/** Um post da Agenda, para a tela de edição. */
-export async function getScheduledPost(accountId: string, id: string): Promise<ScheduledPost | null> {
-  const { data } = await db().from("scheduled_posts").select(COLUMNS).eq("account_id", accountId).eq("id", id).maybeSingle<Row>();
+/** Um post da Agenda, de qualquer conta do dono atual. */
+export async function getScheduledPost(id: string): Promise<ScheduledPost | null> {
+  const { data, error } = await db()
+    .from("scheduled_posts")
+    .select(COLUMNS)
+    .in("account_id", await ownedAccountIds())
+    .eq("id", id)
+    .maybeSingle<Row>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
   return data ? toPost(data) : null;
 }
 
@@ -483,14 +498,13 @@ export async function getScheduledPost(accountId: string, id: string): Promise<S
  * `coverUrl`: endereço novo, `null` para tirar a capa, ou `undefined` para não mexer.
  */
 export async function updateScheduledPost(
-  accountId: string,
   id: string,
   changes: { caption?: string | null; scheduledAt?: Date | null; coverUrl?: string | null },
 ): Promise<void> {
   const { data: row } = await db()
     .from("scheduled_posts")
     .select("kind, status, caption, media, scheduled_at")
-    .eq("account_id", accountId)
+    .in("account_id", await ownedAccountIds())
     .eq("id", id)
     .maybeSingle<{ kind: PostKind; status: string; caption: string | null; media: (MediaInput & Record<string, unknown>)[]; scheduled_at: string }>();
   if (!row) throw new Error("Post não encontrado.");
@@ -549,24 +563,33 @@ export async function updateScheduledPost(
 /** Limite de armazenamento por cliente. */
 export const STORAGE_LIMIT_BYTES = 5 * 1024 * 1024 * 1024;
 
-let usageCache: { at: number; bytes: number } | null = null;
+type Usage = { at: number; bytes: number };
+/** Lembrado por todo o servidor (telas e rotas carregam cópias separadas deste arquivo). */
+const shared = globalThis as typeof globalThis & { autSpaceUsage?: Usage };
 
-/** Quanto espaço os arquivos guardados ocupam agora (R2 + Supabase). Fica em memória por 1 minuto. */
+/** Quanto espaço os arquivos guardados ocupam (R2 + Supabase). O menu usa a última medida, de até 1 minuto. */
 export async function getStorageUsage(fresh = false): Promise<{ usedBytes: number; limitBytes: number }> {
-  if (!fresh && usageCache && Date.now() - usageCache.at < 60_000) {
-    return { usedBytes: usageCache.bytes, limitBytes: STORAGE_LIMIT_BYTES };
+  let usage = shared.autSpaceUsage;
+  if (fresh || !usage || Date.now() - usage.at > 60_000) {
+    const folders = [r2Bytes(), supabaseBytes("painel"), supabaseBytes("mcp")];
+    usage = { at: Date.now(), bytes: (await Promise.all(folders)).reduce((sum, bytes) => sum + bytes, 0) };
+    shared.autSpaceUsage = usage;
   }
-  let bytes = 0;
-  if (r2Enabled()) {
-    for (const object of await listR2Objects("painel/").catch(() => [])) bytes += object.size;
-  }
-  for (const top of ["painel", "mcp"]) {
-    const { data: days } = await db().storage.from("posts").list(top, { limit: 1000 });
-    for (const day of days ?? []) {
-      const { data: files } = await db().storage.from("posts").list(`${top}/${day.name}`, { limit: 1000 });
-      for (const file of files ?? []) bytes += Number((file.metadata as { size?: number } | null)?.size ?? 0);
-    }
-  }
-  usageCache = { at: Date.now(), bytes };
-  return { usedBytes: bytes, limitBytes: STORAGE_LIMIT_BYTES };
+  return { usedBytes: usage.bytes, limitBytes: STORAGE_LIMIT_BYTES };
+}
+
+async function r2Bytes(): Promise<number> {
+  if (!r2Enabled()) return 0;
+  const objects = await listR2Objects("painel/").catch(() => []);
+  return objects.reduce((sum, object) => sum + object.size, 0);
+}
+
+/** Cada pasta guarda uma pasta por dia. */
+async function supabaseBytes(top: string): Promise<number> {
+  const bucket = db().storage.from("posts");
+  const { data: days } = await bucket.list(top, { limit: 1000 });
+  const files = await Promise.all((days ?? []).map((day) => bucket.list(`${top}/${day.name}`, { limit: 1000 })));
+  return files
+    .flatMap((folder) => folder.data ?? [])
+    .reduce((sum, file) => sum + Number((file.metadata as { size?: number } | null)?.size ?? 0), 0);
 }

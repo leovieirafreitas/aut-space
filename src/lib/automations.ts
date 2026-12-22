@@ -1,7 +1,7 @@
 import "server-only";
+import { accountAccess, ownedAccountIds, ownsAccount } from "./accounts";
 import { db } from "./db";
-import { ownedAccountIds, ownsAccount } from "./owner";
-import { decryptSecret } from "./crypto";
+import { remember } from "./memory";
 import { STORY_MEDIA_ID } from "./templates";
 import { getMedia, listMedia, listMediaPage, type InstagramMedia } from "./instagram";
 
@@ -38,7 +38,11 @@ export type Automation = {
 
 export type LinkButtonInput = { label: string; url: string };
 
-export type AutomationStats = { matched: number; sent: number; failed: number; duplicates: number };
+/** Uma linha da lista de fluxos: só o que a lista mostra, sem as mensagens. */
+export type FlowSummary = Pick<
+  Automation,
+  "id" | "accountId" | "name" | "template" | "mediaPermalink" | "mediaThumbnailUrl" | "mediaType" | "keywords" | "active"
+> & { matched: number; sent: number; failed: number };
 
 type AutomationRow = {
   id: string;
@@ -110,29 +114,45 @@ function check<T>(result: { data: T; error: { message: string } | null }): T {
   return result.data;
 }
 
-export async function listAutomations(
-  options: { archived?: boolean } = {},
-): Promise<(Automation & { stats: AutomationStats })[]> {
-  const ids = await ownedAccountIds();
-  let query = db().from("automations").select(COLUMNS).in("account_id", ids).order("created_at", { ascending: false });
-  query = options.archived ? query.not("archived_at", "is", null) : query.is("archived_at", null);
-  const rows = check(await query.returns<AutomationRow[]>());
-  const runs = check(
-    await db().from("automation_runs").select("automation_id, dm_status").in("account_id", ids).returns<{ automation_id: string; dm_status: string }[]>(),
-  );
-  const stats = new Map<string, AutomationStats>();
-  for (const run of runs ?? []) {
-    const s = stats.get(run.automation_id) ?? { matched: 0, sent: 0, failed: 0, duplicates: 0 };
-    s.matched++;
-    if (run.dm_status === "sent") s.sent++;
-    if (run.dm_status === "failed") s.failed++;
-    if (run.dm_status === "skipped_duplicate") s.duplicates++;
-    stats.set(run.automation_id, s);
-  }
-  return (rows ?? []).map((row) => ({
-    ...toAutomation(row),
-    stats: stats.get(row.id) ?? { matched: 0, sent: 0, failed: 0, duplicates: 0 },
-  }));
+type Counted = { count: number }[];
+
+/** Fluxos destas contas, do mais novo para o mais velho. Quem conta os comentários e os directs é o banco. */
+export async function listAutomations(accountIds: string[], options: { archived?: boolean } = {}): Promise<FlowSummary[]> {
+  const archived = Boolean(options.archived);
+  return remember(`fluxos ${accountIds} ${archived}`, ["automations", "automation_runs"], async () => {
+    const query = db()
+      .from("automations")
+      .select(
+        "id, account_id, name, template, media_permalink, media_thumbnail_url, media_type, keywords, active, " +
+          "matched:automation_runs(count), sent:automation_runs(count), failed:automation_runs(count)",
+      )
+      .in("account_id", accountIds)
+      .eq("sent.dm_status", "sent")
+      .eq("failed.dm_status", "failed")
+      .order("created_at", { ascending: false });
+    const rows = check(
+      await (archived ? query.not("archived_at", "is", null) : query.is("archived_at", null)).returns<
+        (Pick<
+          AutomationRow,
+          "id" | "account_id" | "name" | "template" | "media_permalink" | "media_thumbnail_url" | "media_type" | "keywords" | "active"
+        > & { matched: Counted; sent: Counted; failed: Counted })[]
+      >(),
+    );
+    return (rows ?? []).map((row) => ({
+      id: row.id,
+      accountId: row.account_id,
+      name: row.name,
+      template: row.template,
+      mediaPermalink: row.media_permalink,
+      mediaThumbnailUrl: row.media_thumbnail_url,
+      mediaType: row.media_type,
+      keywords: row.keywords,
+      active: row.active,
+      matched: row.matched[0]?.count ?? 0,
+      sent: row.sent[0]?.count ?? 0,
+      failed: row.failed[0]?.count ?? 0,
+    }));
+  });
 }
 
 export async function getAutomation(id: string): Promise<Automation | null> {
@@ -206,7 +226,7 @@ export async function createAutomation(input: NewAutomation): Promise<string> {
   const media =
     input.mediaId === STORY_MEDIA_ID
       ? { id: STORY_MEDIA_ID, permalink: null, caption: null, thumbnailUrl: null, mediaUrl: null, mediaType: "STORY" }
-      : await getMedia(await accountToken(input.accountId), input.mediaId);
+      : await getMedia((await accountAccess(input.accountId)).token, input.mediaId);
   const row = check(
     await db()
       .from("automations")
@@ -248,14 +268,15 @@ export async function setAutomationActive(id: string, active: boolean) {
   );
 }
 
-/** Quantos fluxos ativos (não arquivados) e arquivados existem. */
-export async function countAutomations() {
-  const ids = await ownedAccountIds();
-  const [active, archived] = await Promise.all([
-    db().from("automations").select("id", { count: "exact", head: true }).in("account_id", ids).is("archived_at", null),
-    db().from("automations").select("id", { count: "exact", head: true }).in("account_id", ids).not("archived_at", "is", null),
-  ]);
-  return { active: active.count ?? 0, archived: archived.count ?? 0 };
+/** Quantos fluxos ativos (não arquivados) e arquivados estas contas têm. */
+export async function countAutomations(accountIds: string[]) {
+  return remember(`contagem de fluxos ${accountIds}`, ["automations"], async () => {
+    const all = () => db().from("automations").select("id", { count: "exact", head: true }).in("account_id", accountIds);
+    const [active, archived] = await Promise.all([all().is("archived_at", null), all().not("archived_at", "is", null)]);
+    check(active);
+    check(archived);
+    return { active: active.count ?? 0, archived: archived.count ?? 0 };
+  });
 }
 
 /** Edita um fluxo. Trocar de post copia de novo os dados do post da Meta. */
@@ -266,7 +287,7 @@ export async function updateAutomation(id: string, input: NewAutomation) {
   );
   let mediaFields = {};
   if (current && current.media_id !== input.mediaId && input.mediaId !== STORY_MEDIA_ID) {
-    const media = await getMedia(await accountToken(input.accountId), input.mediaId);
+    const media = await getMedia((await accountAccess(input.accountId)).token, input.mediaId);
     mediaFields = {
       media_id: media.id,
       media_permalink: media.permalink,
@@ -315,27 +336,16 @@ export async function deleteAutomation(id: string) {
   check(await db().from("automations").delete().eq("id", id).in("account_id", await ownedAccountIds()));
 }
 
-async function accountToken(accountId: string): Promise<string> {
-  if (!(await ownsAccount(accountId))) throw new Error("Conta não encontrada.");
-  const row = check(
-    await db().from("accounts").select("access_token_enc").eq("id", accountId).single<{ access_token_enc: string }>(),
-  );
-  if (!row) throw new Error("Conta não encontrada.");
-  return decryptSecret(row.access_token_enc);
-}
-
 /** Uma página de posts de uma conta (janela "Ver mais posts"). */
 export async function listAccountMediaPage(accountId: string, after?: string) {
-  const row = check(
-    await db().from("accounts").select("ig_user_id").eq("id", accountId).single<{ ig_user_id: string }>(),
-  );
-  if (!row) throw new Error("Conta não encontrada.");
-  return listMediaPage(await accountToken(accountId), row.ig_user_id, 24, after);
+  const { token, igUserId } = await accountAccess(accountId);
+  return listMediaPage(token, igUserId, 24, after);
 }
 
 /** Posts recentes de uma conta, para escolher no formulário. */
-export async function listAccountMedia(accountId: string, igUserId: string): Promise<InstagramMedia[]> {
-  return listMedia(await accountToken(accountId), igUserId, 24);
+export async function listAccountMedia(accountId: string): Promise<InstagramMedia[]> {
+  const { token, igUserId } = await accountAccess(accountId);
+  return listMedia(token, igUserId, 24);
 }
 
 export type Contact = {
@@ -350,41 +360,51 @@ export type Contact = {
   lastAutomationName: string | null;
 };
 
-export async function listContacts(limit = 200): Promise<Contact[]> {
-  const rows = check(
-    await db()
-      .from("contacts")
-      .select(
-        "id, username, first_seen_at, last_seen_at, interactions, dm_sent_count, last_comment_text, accounts(username), automations(name)",
-      )
-      .in("account_id", await ownedAccountIds())
-      .order("last_seen_at", { ascending: false })
-      .limit(limit)
-      .returns<
-        {
-          id: string;
-          username: string | null;
-          first_seen_at: string;
-          last_seen_at: string;
-          interactions: number;
-          dm_sent_count: number;
-          last_comment_text: string | null;
-          accounts: { username: string } | null;
-          automations: { name: string } | null;
-        }[]
-      >(),
-  );
-  return (rows ?? []).map((r) => ({
-    id: r.id,
-    accountUsername: r.accounts?.username ?? null,
-    username: r.username,
-    firstSeenAt: new Date(r.first_seen_at),
-    lastSeenAt: new Date(r.last_seen_at),
-    interactions: r.interactions,
-    dmSentCount: r.dm_sent_count,
-    lastCommentText: r.last_comment_text,
-    lastAutomationName: r.automations?.name ?? null,
-  }));
+/** Quem interagiu com os fluxos destas contas, começando por quem apareceu por último. */
+export async function listContacts(accountIds: string[], limit = 200): Promise<Contact[]> {
+  return remember(`contatos ${accountIds} ${limit}`, ["contacts", "automations"], async () => {
+    const rows = check(
+      await db()
+        .from("contacts")
+        .select(
+          "id, username, first_seen_at, last_seen_at, interactions, dm_sent_count, last_comment_text, accounts(username), automations(name)",
+        )
+        .in("account_id", accountIds)
+        .order("last_seen_at", { ascending: false })
+        .limit(limit)
+        .returns<
+          {
+            id: string;
+            username: string | null;
+            first_seen_at: string;
+            last_seen_at: string;
+            interactions: number;
+            dm_sent_count: number;
+            last_comment_text: string | null;
+            accounts: { username: string } | null;
+            automations: { name: string } | null;
+          }[]
+        >(),
+    );
+    return (rows ?? []).map((r) => ({
+      id: r.id,
+      accountUsername: r.accounts?.username ?? null,
+      username: r.username,
+      firstSeenAt: new Date(r.first_seen_at),
+      lastSeenAt: new Date(r.last_seen_at),
+      interactions: r.interactions,
+      dmSentCount: r.dm_sent_count,
+      lastCommentText: r.last_comment_text,
+      lastAutomationName: r.automations?.name ?? null,
+    }));
+  });
+}
+
+/** Quantas pessoas já interagiram com os fluxos destas contas. */
+export async function countContacts(accountIds: string[]): Promise<number> {
+  const result = await db().from("contacts").select("id", { count: "exact", head: true }).in("account_id", accountIds);
+  check(result);
+  return result.count ?? 0;
 }
 
 export type Gate = {

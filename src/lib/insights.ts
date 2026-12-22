@@ -1,8 +1,7 @@
 import "server-only";
 import { db } from "./db";
-import { currentOwner } from "./owner";
-import type { Owner } from "./session";
-import { DEFAULT_TIME_ZONE, isValidTimeZone } from "./timezone";
+import { remember } from "./memory";
+import { accountZone } from "./timezone";
 import { decryptSecret } from "./crypto";
 import { graphGet, listMediaPage, type InstagramMedia } from "./instagram";
 
@@ -254,45 +253,34 @@ type AccountRow = {
 
 const ACCOUNT_COLUMNS = "id, ig_user_id, username, followers_count, access_token_enc, status, timezone";
 
-/** Primeira conta do dono de quem está usando o painel. */
-async function firstAccount(): Promise<AccountRow | null> {
-  const owner = await currentOwner();
-  const { data } = await db()
-    .from("accounts")
-    .select(ACCOUNT_COLUMNS)
-    .eq("owner", owner)
-    .neq("status", "expired")
-    .order("connected_at", { ascending: true })
-    .limit(1)
-    .maybeSingle<AccountRow>();
-  return data ?? null;
-}
-
 export type StoredDashboard = Dashboard & { fetchedAt: string; ageMs: number };
 
-/** Lê os dados guardados (instantâneo). null quando ainda não foram buscados. */
-export async function getStoredDashboard(period: Period): Promise<StoredDashboard | null> {
-  const account = await firstAccount();
-  if (!account) return null;
-  const { data } = await db()
-    .from("insights_snapshots")
-    .select("data, fetched_at")
-    .eq("account_id", account.id)
-    .eq("period", period)
-    .maybeSingle<{ data: Dashboard; fetched_at: string }>();
-  return data
-    ? { ...data.data, fetchedAt: data.fetched_at, ageMs: Date.now() - new Date(data.fetched_at).getTime() }
+/** Lê os dados guardados de uma conta (instantâneo). null quando ainda não foram buscados. */
+export async function getStoredDashboard(accountId: string, period: Period): Promise<StoredDashboard | null> {
+  const stored = await remember(`dados ${accountId} ${period}`, ["insights_snapshots"], async () => {
+    const { data, error } = await db()
+      .from("insights_snapshots")
+      .select("data, fetched_at")
+      .eq("account_id", accountId)
+      .eq("period", period)
+      .maybeSingle<{ data: Dashboard; fetched_at: string }>();
+    if (error) throw new Error(`Supabase: ${error.message}`);
+    return data;
+  });
+  return stored
+    ? { ...stored.data, fetchedAt: stored.fetched_at, ageMs: Date.now() - new Date(stored.fetched_at).getTime() }
     : null;
 }
 
 /**
  * Busca na Meta os períodos de 7 e 30 dias e guarda no banco. Devolve quantas contas foram atualizadas.
- * No painel atualiza só as contas de quem pediu; o cron diário passa { all: true }.
+ * O painel atualiza só a conta aberta (quem chama já conferiu de quem ela é); a rotina do dia, todas.
  */
-export async function refreshDashboards(options: { all?: boolean; owner?: Owner } = {}): Promise<number> {
+export async function refreshDashboards(which: { all: true } | { accountId: string }): Promise<number> {
   let query = db().from("accounts").select(ACCOUNT_COLUMNS).neq("status", "expired");
-  if (!options.all) query = query.eq("owner", options.owner ?? (await currentOwner()));
-  const { data: accounts } = await query.returns<AccountRow[]>();
+  if ("accountId" in which) query = query.eq("id", which.accountId);
+  const { data: accounts, error: readError } = await query.returns<AccountRow[]>();
+  if (readError) throw new Error(`Supabase: ${readError.message}`);
   let done = 0;
   for (const account of accounts ?? []) {
     const [week, month] = await Promise.all([fetchDashboard(account, 7), fetchDashboard(account, 30)]);
@@ -309,14 +297,7 @@ export async function refreshDashboards(options: { all?: boolean; owner?: Owner 
   return done;
 }
 
-/** Busca direto na Meta, sem guardar (mais lento). */
-export async function loadDashboard(period: Period): Promise<Dashboard | null> {
-  const account = await firstAccount();
-  return account ? fetchDashboard(account, period) : null;
-}
-
 async function fetchDashboard(account: AccountRow, period: Period): Promise<Dashboard> {
-
   const token = decryptSecret(account.access_token_enc);
   const ig = account.ig_user_id;
   const until = Math.floor(Date.now() / 1000);
@@ -350,7 +331,7 @@ async function fetchDashboard(account: AccountRow, period: Period): Promise<Dash
     reachDaily,
     followerDaily,
     posts,
-    weekdays: weekdayBuckets(page.media, account.timezone && isValidTimeZone(account.timezone) ? account.timezone : DEFAULT_TIME_ZONE),
+    weekdays: weekdayBuckets(page.media, accountZone(account)),
     funnel,
     errors,
   };

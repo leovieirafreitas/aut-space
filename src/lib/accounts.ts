@@ -1,7 +1,10 @@
 import "server-only";
+import { cache } from "react";
+import { cookies } from "next/headers";
 import { db } from "./db";
 import { decryptSecret, encryptSecret } from "./crypto";
 import { getInstagramProfile, inspectToken, type InstagramProfile, type TokenInfo } from "./instagram";
+import { remember } from "./memory";
 import { currentOwner } from "./owner";
 import type { Owner } from "./session";
 
@@ -9,6 +12,12 @@ import type { Owner } from "./session";
   Camada de dados das contas. O token nunca sai daqui descriptografado,
   e nenhuma consulta de tela seleciona a coluna do token.
 */
+
+/** Quantas contas do Instagram cada login pode conectar. */
+export const MAX_ACCOUNTS = 3;
+
+/** Cookie com a conta aberta no painel. */
+export const ACCOUNT_COOKIE = "aut_conta";
 
 export type AccountStatus = "active" | "expired" | "error";
 
@@ -29,10 +38,12 @@ export type Account = {
   status: AccountStatus;
   lastError: string | null;
   connectedAt: Date;
+  /** Fuso do navegador de quem usa o painel. */
+  timezone: string;
 };
 
 const PUBLIC_COLUMNS =
-  "id, ig_user_id, username, name, account_type, profile_picture_url, followers_count, follows_count, media_count, permissions, token_expires_at, token_checked_at, status, last_error, connected_at";
+  "id, ig_user_id, username, name, account_type, profile_picture_url, followers_count, follows_count, media_count, permissions, token_expires_at, token_checked_at, status, last_error, connected_at, timezone";
 
 type AccountRow = {
   id: string;
@@ -50,6 +61,7 @@ type AccountRow = {
   status: AccountStatus;
   last_error: string | null;
   connected_at: string;
+  timezone: string;
 };
 
 const toDate = (value: string | null) => (value ? new Date(value) : null);
@@ -71,6 +83,7 @@ function toAccount(row: AccountRow): Account {
     status: row.status,
     lastError: row.last_error,
     connectedAt: new Date(row.connected_at),
+    timezone: row.timezone,
   };
 }
 
@@ -117,12 +130,17 @@ export async function saveConnectedAccount(input: {
   }
 
   const now = new Date();
+  // Conta nova: já entra com o fuso das outras contas deste login.
+  const sibling = existing
+    ? null
+    : (await db().from("accounts").select("timezone").eq("owner", input.owner).limit(1).maybeSingle<{ timezone: string }>()).data;
   const { error } = await db()
     .from("accounts")
     .upsert(
       {
         ig_user_id: input.profile.igUserId,
         owner: input.owner,
+        ...(sibling ? { timezone: sibling.timezone } : {}),
         ...profileColumns(input.profile),
         ...tokenColumns(input.token, now),
         client_business_id: input.clientBusinessId,
@@ -136,17 +154,64 @@ export async function saveConnectedAccount(input: {
   if (error) throw new Error(`Supabase: ${error.message}`);
 }
 
-/** Contas do dono de quem está usando o painel. */
-export async function listAccounts(): Promise<Account[]> {
+/** IDs do Instagram já conectados neste login. Vai direto ao banco: é o que decide se cabe mais uma conta. */
+export async function connectedIgUserIds(owner: Owner): Promise<Set<string>> {
+  const { data, error } = await db().from("accounts").select("ig_user_id").eq("owner", owner).returns<{ ig_user_id: string }[]>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return new Set((data ?? []).map((row) => row.ig_user_id));
+}
+
+/** Contas do dono de quem está usando o painel, na ordem em que entraram. */
+export const listAccounts = cache(async (): Promise<Account[]> => {
   const owner = await currentOwner();
+  return remember(`contas ${owner}`, ["accounts"], async () => {
+    const { data, error } = await db()
+      .from("accounts")
+      .select(PUBLIC_COLUMNS)
+      .eq("owner", owner)
+      .order("connected_at", { ascending: true })
+      .returns<AccountRow[]>();
+    if (error) throw new Error(`Supabase: ${error.message}`);
+    return (data ?? []).map(toAccount);
+  });
+});
+
+/** Nenhuma conta tem este id: serve de filtro quando o dono ainda não conectou conta nenhuma. */
+const NO_ACCOUNT = "00000000-0000-0000-0000-000000000000";
+
+/** IDs das contas do dono atual. Nunca vem vazia, para o filtro .in() não liberar nem quebrar a consulta. */
+export async function ownedAccountIds(): Promise<string[]> {
+  const ids = (await listAccounts()).map((account) => account.id);
+  return ids.length > 0 ? ids : [NO_ACCOUNT];
+}
+
+/** true se a conta é do dono atual. */
+export async function ownsAccount(accountId: string): Promise<boolean> {
+  return (await ownedAccountIds()).includes(accountId);
+}
+
+/**
+ * A conta aberta no painel: a escolhida no menu ou, sem escolha, a primeira que está funcionando.
+ * O cookie só vale se a conta for do dono de quem entrou.
+ */
+export const currentAccount = cache(async (): Promise<Account | null> => {
+  const accounts = await listAccounts();
+  const chosen = (await cookies()).get(ACCOUNT_COOKIE)?.value;
+  return accounts.find((a) => a.id === chosen) ?? accounts.find((a) => a.status !== "expired") ?? accounts[0] ?? null;
+});
+
+/** O que é preciso para falar com a Meta em nome de uma conta do dono atual. */
+export async function accountAccess(accountId: string): Promise<{ id: string; igUserId: string; username: string; token: string }> {
+  if (!(await ownsAccount(accountId))) throw new Error("Conta não encontrada. Recarregue a página.");
   const { data, error } = await db()
     .from("accounts")
-    .select(PUBLIC_COLUMNS)
-    .eq("owner", owner)
-    .order("connected_at", { ascending: true })
-    .returns<AccountRow[]>();
+    .select("ig_user_id, username, access_token_enc, status")
+    .eq("id", accountId)
+    .maybeSingle<{ ig_user_id: string; username: string; access_token_enc: string; status: AccountStatus }>();
   if (error) throw new Error(`Supabase: ${error.message}`);
-  return (data ?? []).map(toAccount);
+  if (!data) throw new Error("Conta não encontrada. Recarregue a página.");
+  if (data.status === "expired") throw new Error(`O acesso de @${data.username} venceu. Reconecte a conta em Contas.`);
+  return { id: accountId, igUserId: data.ig_user_id, username: data.username, token: decryptSecret(data.access_token_enc) };
 }
 
 export type SyncReport = {

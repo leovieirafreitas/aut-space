@@ -5,7 +5,7 @@ import { redirect } from "next/navigation";
 import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { requireSession } from "@/lib/auth";
-import { listAccounts } from "@/lib/accounts";
+import { currentAccount, listAccounts } from "@/lib/accounts";
 import { listAccountMedia } from "@/lib/automations";
 import { getTemplate } from "@/lib/templates";
 import { FlowForm } from "../flow-form";
@@ -40,12 +40,13 @@ async function Content({ searchParams }: { searchParams: PageProps<"/fluxos/novo
       </>
     );
   }
-  const account = accounts.find((a) => a.id === conta) ?? accounts[0];
+  const wanted = typeof conta === "string" ? conta : (await currentAccount())?.id;
+  const account = accounts.find((a) => a.id === wanted) ?? accounts[0];
 
   let media: Awaited<ReturnType<typeof listAccountMedia>> = [];
   let mediaError: string | null = null;
   try {
-    media = await listAccountMedia(account.id, account.igUserId);
+    media = await listAccountMedia(account.id);
   } catch (err) {
     mediaError = err instanceof Error ? err.message : "erro desconhecido";
   }

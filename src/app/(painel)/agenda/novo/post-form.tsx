@@ -94,7 +94,7 @@ function putWithProgress(url: string, body: Blob, mime: string, onProgress: (fra
 }
 
 /** `largeUploads`: o armazenamento grande (R2) está ligado, então vídeo de qualquer tamanho sobe num envio só. */
-export function PostForm({ largeUploads = false }: { largeUploads?: boolean }) {
+export function PostForm({ account, largeUploads = false }: { account: { id: string; username: string }; largeUploads?: boolean }) {
   const router = useRouter();
   const fileInput = useRef<HTMLInputElement>(null);
   const [kind, setKind] = useState<Kind>("REELS");
@@ -136,7 +136,7 @@ export function PostForm({ largeUploads = false }: { largeUploads?: boolean }) {
     setProgress({ label: "Preparando o envio na Meta…", pct: 0 });
     // Capa escolhida: sobe primeiro, porque a Meta recebe o endereço dela junto com o pedido do envio.
     const coverUrl = cover ? await putToStorage(await toJpeg(cover), "image/jpeg") : null;
-    const started = await startReelUploadAction(caption, true, coverUrl);
+    const started = await startReelUploadAction(account.id, caption, true, coverUrl);
     if (!started.ok) throw new Error(started.error);
 
     const parts: string[] = [];
@@ -150,7 +150,7 @@ export function PostForm({ largeUploads = false }: { largeUploads?: boolean }) {
       const res = await fetch(`/api/agenda/forward/${started.containerId}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ parts, size: file.size, partSize: PREVIEW_PART }),
+        body: JSON.stringify({ accountId: account.id, parts, size: file.size, partSize: PREVIEW_PART }),
       }).catch(() => null);
       const data = res
         ? ((await res.json().catch(() => null)) as { complete?: boolean; offset?: number; retryAfterMs?: number; error?: string } | null)
@@ -226,7 +226,7 @@ export function PostForm({ largeUploads = false }: { largeUploads?: boolean }) {
       : null;
 
     try {
-      const draft: PostDraft = { kind, caption, scheduledAt: scheduled ? scheduled.toISOString() : null, trigger };
+      const draft: PostDraft = { accountId: account.id, kind, caption, scheduledAt: scheduled ? scheduled.toISOString() : null, trigger };
       const farAhead = scheduled !== null && scheduled.getTime() - Date.now() > DIRECT_MAX_AHEAD;
       // Com o armazenamento grande, o Reel sobe de uma vez e a Meta baixa pelo link (qualquer tamanho, qualquer data).
       if (kind === "REELS" && !farAhead && !largeUploads) {
@@ -511,7 +511,7 @@ export function PostForm({ largeUploads = false }: { largeUploads?: boolean }) {
       <div className="flex gap-2">
         <button type="submit" className="btn btn-solid" disabled={busy}>
           <Icon name={mode === "now" ? "send" : "cal"} />
-          {busy ? "Enviando…" : mode === "now" ? "Publicar agora" : "Agendar post"}
+          {busy ? "Enviando…" : `${mode === "now" ? "Publicar agora" : "Agendar"} em @${account.username}`}
         </button>
       </div>
     </form>

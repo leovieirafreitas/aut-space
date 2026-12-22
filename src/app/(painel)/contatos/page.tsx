@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import { Icon } from "@/components/icons";
 import { PageHeader } from "@/components/page-header";
+import { currentAccount } from "@/lib/accounts";
 import { requireSession } from "@/lib/auth";
 import { applyAccountTimeZone } from "@/lib/timezone";
 import { listContacts } from "@/lib/automations";
@@ -26,7 +27,8 @@ export default function ContactsPage() {
 async function ContactList() {
   await requireSession();
   await applyAccountTimeZone();
-  const contacts = await listContacts();
+  const account = await currentAccount();
+  const contacts = account ? await listContacts([account.id]) : [];
 
   if (contacts.length === 0) {
     return (

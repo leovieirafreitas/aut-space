@@ -158,7 +158,7 @@ O pedido foi aprovado em 22 de dezembro de 2026, com as 6 permissões.
 
 1. **Publicar o app:** painel do app > Publicar. Sem isso a Meta não manda os avisos de verdade.
 2. **Avisos na hora (webhooks):** a Meta avisa cada comentário e cada direct, e a mensagem sai em segundos. A leitura continua como rede de segurança. Como ligar: README, seção 6.
-3. **Contas de clientes:** com o app publicado, podem ser conectadas sem função no app. Antes, o @ precisa entrar em `ALLOWED_IG_USERNAMES`.
+3. **Contas de clientes:** com o app publicado, podem ser conectadas sem função no app. Cada login conecta até 3.
 
 ## Pedidos futuros
 

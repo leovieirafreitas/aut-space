@@ -2,17 +2,18 @@ import { Suspense } from "react";
 import Link from "next/link";
 import type { Metadata } from "next";
 import { Icon, type IconName } from "@/components/icons";
+import { currentAccount } from "@/lib/accounts";
 import { requireSession } from "@/lib/auth";
 import { applyAccountTimeZone } from "@/lib/timezone";
-import { db } from "@/lib/db";
 import { formatAgo } from "@/lib/format";
-import { loadHome, type ActivityItem } from "@/lib/home";
+import { loadHome, type ActivityItem, type HomeSummary } from "@/lib/home";
 import { getStoredDashboard } from "@/lib/insights";
 import { TEMPLATES } from "@/lib/templates";
 
 export const metadata: Metadata = { title: "Início" };
 
 const full = new Intl.NumberFormat("pt-BR");
+const EMPTY_HOME: HomeSummary = { dmsThisMonth: 0, contacts: 0, activeFlows: 0, pausedFlows: 0, activity: [] };
 const FEATURED = ["link", "follow_gate", "gift_followers", "nudge"];
 
 export default function HomePage() {
@@ -40,19 +41,8 @@ function Skeleton() {
 async function Content() {
   const session = await requireSession();
   await applyAccountTimeZone();
-  const [home, week, account] = await Promise.all([
-    loadHome(),
-    getStoredDashboard(7),
-    db()
-      .from("accounts")
-      .select("username, name, followers_count")
-      .eq("owner", session.owner)
-      .neq("status", "expired")
-      .order("connected_at", { ascending: true })
-      .limit(1)
-      .maybeSingle<{ username: string; name: string | null; followers_count: number | null }>(),
-  ]);
-  const ig = account.data;
+  const ig = await currentAccount();
+  const [home, week] = ig ? await Promise.all([loadHome(ig), getStoredDashboard(ig.id, 7)]) : [EMPTY_HOME, null];
   const firstName = ig?.name?.split(" ")[0] || session.email.split("@")[0];
   const featured = FEATURED.map((id) => TEMPLATES.find((t) => t.id === id)).filter((t) => t && t.available);
 
@@ -65,6 +55,14 @@ async function Content() {
           text="Com a conta conectada, os fluxos passam a responder comentários com direct."
           href="/contas"
           cta="Conectar"
+        />
+      ) : ig.status === "expired" ? (
+        <Banner
+          tone="warn"
+          title={`O acesso de @${ig.username} venceu`}
+          text="Enquanto a conta não for reconectada, ninguém recebe direct por ela."
+          href="/contas"
+          cta="Reconectar"
         />
       ) : home.activeFlows === 0 ? (
         <Banner
@@ -88,7 +86,7 @@ async function Content() {
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat label="Directs enviados" value={home.dmsThisMonth} note="Este mês" icon="send" />
         <Stat label="Contatos" value={home.contacts} note="Pessoas que interagiram" icon="users" href="/contatos" linkLabel="Ver contatos" />
-        <Stat label="Seguidores" value={ig?.followers_count ?? null} note={ig ? `@${ig.username}` : "Sem conta conectada"} icon="user" />
+        <Stat label="Seguidores" value={ig?.followersCount ?? null} note={ig ? `@${ig.username}` : "Sem conta conectada"} icon="user" />
         <Stat
           label="Fluxos ativos"
           value={home.activeFlows}

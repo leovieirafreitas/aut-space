@@ -1,5 +1,4 @@
-import { NextResponse, after, type NextRequest } from "next/server";
-import { env } from "@/lib/env";
+import { after, type NextRequest } from "next/server";
 import { safeEqual } from "@/lib/crypto";
 import {
   exchangeCodeForToken,
@@ -9,14 +8,15 @@ import {
   inspectToken,
   InstagramApiError,
 } from "@/lib/instagram";
-import { AccountOwnedElsewhereError, saveConnectedAccount } from "@/lib/accounts";
+import { AccountOwnedElsewhereError, connectedIgUserIds, MAX_ACCOUNTS, saveConnectedAccount } from "@/lib/accounts";
 import { ensureNotices } from "@/lib/maintenance";
+import { goTo } from "@/lib/redirect";
 import { OAUTH_STATE_COOKIE, SESSION_COOKIE, unsealSession } from "@/lib/session";
 
 /**
  * Volta da Meta depois do login unificado:
  * código → token da empresa (BISU) → contas do Instagram compartilhadas → perfis →
- * salva as contas permitidas, com o token criptografado → abre a sessão.
+ * salva as contas, com o token criptografado, até o limite de cada login.
  */
 export async function GET(request: NextRequest) {
   const params = request.nextUrl.searchParams;
@@ -24,14 +24,14 @@ export async function GET(request: NextRequest) {
   // Só quem já entrou no painel (e-mail e senha) pode conectar um Instagram. A conta fica com o dono desse login.
   const session = unsealSession(request.cookies.get(SESSION_COOKIE)?.value);
   if (!session) {
-    return NextResponse.redirect(new URL("/entrar", request.url));
+    return goTo("/entrar");
   }
 
-  const fail = (code: string, detail?: unknown) => {
+  const fail = (code: string, detail?: unknown, extra: Record<string, string> = {}) => {
     if (detail) {
       console.error(`[auth] falha no login (${code}):`, detail instanceof Error ? detail.message : detail);
     }
-    const response = NextResponse.redirect(new URL(`/contas?erro=${code}`, request.url));
+    const response = goTo(`/contas?${new URLSearchParams({ erro: code, ...extra })}`);
     response.cookies.delete({ name: OAUTH_STATE_COOKIE, path: "/api/auth/instagram" });
     return response;
   };
@@ -51,18 +51,6 @@ export async function GET(request: NextRequest) {
   const code = params.get("code");
   if (!code) return fail("codigo");
 
-  // A lista de @ permitidos vale para o login principal. O analista da Meta conecta a conta de teste dele,
-  // que fica no espaço separado dele e não enxerga nada do login principal.
-  let allowed: string[] | null = null;
-  if (session.owner === "admin") {
-    try {
-      allowed = env.allowedUsernames;
-      if (allowed.length === 0) return fail("config", "ALLOWED_IG_USERNAMES está vazio");
-    } catch (err) {
-      return fail("config", err);
-    }
-  }
-
   try {
     const { accessToken } = await exchangeCodeForToken(code);
     const token = await inspectToken(accessToken);
@@ -75,15 +63,18 @@ export async function GET(request: NextRequest) {
     if (assigned.length === 0) return fail("sem_conta");
 
     const profiles = await Promise.all(assigned.map((account) => getInstagramProfile(accessToken, account.id)));
-    const permitted = allowed
-      ? profiles.filter((profile) => allowed.includes(profile.username.toLowerCase()))
-      : profiles;
-    if (permitted.length === 0) {
-      return fail("nao_permitida", `nenhuma de ${profiles.map((p) => "@" + p.username).join(", ")} está em ALLOWED_IG_USERNAMES`);
-    }
 
+    // Quem já está conectada sempre passa (é uma reconexão). As novas só entram se couberem todas:
+    // escolher por conta própria quais ficam de fora conectaria a conta errada.
+    let saved: typeof profiles;
+    let added: number;
+    let free: number;
     try {
-      for (const profile of permitted) {
+      const known = await connectedIgUserIds(session.owner);
+      added = profiles.filter((profile) => !known.has(profile.igUserId)).length;
+      free = Math.max(0, MAX_ACCOUNTS - known.size);
+      saved = added <= free ? profiles : profiles.filter((profile) => known.has(profile.igUserId));
+      for (const profile of saved) {
         await saveConnectedAccount({ profile, accessToken, token, clientBusinessId, owner: session.owner });
       }
     } catch (err) {
@@ -91,10 +82,11 @@ export async function GET(request: NextRequest) {
     }
     // Pede à Meta para avisar na hora os comentários e directs destas contas.
     after(async () => {
-      for (const profile of permitted) await ensureNotices(profile.username, profile.igUserId, accessToken);
+      for (const profile of saved) await ensureNotices(profile.username, profile.igUserId, accessToken);
     });
+    if (added > free) return fail("limite", undefined, { novas: String(added), vagas: String(free) });
 
-    const response = NextResponse.redirect(new URL(`/contas?conectada=${permitted.length}`, request.url));
+    const response = goTo(`/contas?conectada=${saved.length}`);
     response.cookies.delete({ name: OAUTH_STATE_COOKIE, path: "/api/auth/instagram" });
     return response;
   } catch (err) {

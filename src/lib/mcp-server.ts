@@ -1,10 +1,9 @@
 import "server-only";
 import { z } from "zod";
 import { createMcpHandler } from "mcp-handler";
-import { db } from "./db";
-import { listAccounts } from "./accounts";
-import { currentOwner } from "./owner";
+import { accountAccess, listAccounts, ownedAccountIds, type Account } from "./accounts";
 import {
+  countContacts,
   createAutomation,
   getAutomation,
   listAccountMediaPage,
@@ -26,14 +25,13 @@ import {
   updateScheduledPost,
   type PostKind,
 } from "./agenda";
-import { decryptSecret } from "./crypto";
 import { env } from "./env";
 import { createMediaContainer, getContainerStatus } from "./instagram";
 import { r2Enabled } from "./r2";
 import { createUploadTicket } from "./upload-ticket";
 import { formatDateTime } from "./format";
-import { getAccountTimeZone, parseLocalDateTime } from "./timezone";
-import { getStoredDashboard, loadDashboard } from "./insights";
+import { accountZone, parseLocalDateTime } from "./timezone";
+import { getStoredDashboard, refreshDashboards } from "./insights";
 
 /*
   Servidor MCP do Aut Space. O Claude (ou outro cliente MCP) conversa com o sistema por estas ferramentas.
@@ -43,21 +41,34 @@ import { getStoredDashboard, loadDashboard } from "./insights";
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 const fail = (message: string) => ({ content: [{ type: "text" as const, text: message }], isError: true });
 
-async function firstAccountWithToken() {
-  const { data } = await db()
-    .from("accounts")
-    .select("id, ig_user_id, access_token_enc")
-    .eq("owner", await currentOwner())
-    .neq("status", "expired")
-    .order("connected_at", { ascending: true })
-    .limit(1)
-    .maybeSingle<{ id: string; ig_user_id: string; access_token_enc: string }>();
-  return data ?? null;
+const CONTA = z
+  .string()
+  .optional()
+  .describe("O @ da conta do Instagram. Obrigatório quando há mais de uma conta conectada (veja em resumo).");
+
+/**
+ * A conta que o pedido quer usar. Com uma só conectada, é ela. Com várias e sem dizer qual, devolve erro com a lista:
+ * escolher sozinho poderia postar no perfil errado.
+ */
+async function pickAccount(conta: string | undefined): Promise<Account | string> {
+  const accounts = (await listAccounts()).filter((a) => a.status !== "expired");
+  if (accounts.length === 0) return "Nenhuma conta do Instagram conectada. Conecte em Contas no painel.";
+  const names = accounts.map((a) => `@${a.username}`).join(", ");
+  if (conta) {
+    const wanted = conta.trim().replace(/^@/, "").toLowerCase();
+    return accounts.find((a) => a.username.toLowerCase() === wanted) ?? `Não achei a conta @${wanted}. Contas conectadas: ${names}.`;
+  }
+  if (accounts.length > 1) return `Há mais de uma conta conectada: ${names}. Pergunte ao usuário em qual e passe o @ em \`conta\`.`;
+  return accounts[0];
 }
 
-async function firstAccount() {
-  const accounts = (await listAccounts()).filter((a) => a.status !== "expired");
-  return accounts[0] ?? null;
+/** Contas de uma consulta: a pedida, ou todas quando o pedido não diz qual. */
+async function accountsToRead(conta: string | undefined): Promise<{ ids: string[]; nameOf: (id: string) => string | null } | string> {
+  const all = await listAccounts();
+  const nameOf = (id: string) => all.find((a) => a.id === id)?.username ?? null;
+  if (!conta) return { ids: await ownedAccountIds(), nameOf };
+  const account = await pickAccount(conta);
+  return typeof account === "string" ? account : { ids: [account.id], nameOf };
 }
 
 export const mcpHandler = createMcpHandler(
@@ -70,13 +81,23 @@ export const mcpHandler = createMcpHandler(
         inputSchema: z.object({}),
       },
       async () => {
-        const [accounts, flows, contacts] = await Promise.all([listAccounts(), listAutomations(), listContacts(1000)]);
+        const ids = await ownedAccountIds();
+        const [accounts, flows, contacts] = await Promise.all([listAccounts(), listAutomations(ids), countContacts(ids)]);
+        const totals = (list: typeof flows) => ({
+          fluxos_ativos: list.filter((f) => f.active).length,
+          fluxos_pausados: list.filter((f) => !f.active).length,
+          directs_enviados: list.reduce((sum, f) => sum + f.sent, 0),
+        });
         return json({
-          contas: accounts.map((a) => ({ username: a.username, seguidores: a.followersCount, posts: a.mediaCount, status: a.status })),
-          fluxos_ativos: flows.filter((f) => f.active).length,
-          fluxos_pausados: flows.filter((f) => !f.active).length,
-          directs_enviados: flows.reduce((sum, f) => sum + f.stats.sent, 0),
-          contatos: contacts.length,
+          contas: accounts.map((a) => ({
+            username: a.username,
+            seguidores: a.followersCount,
+            posts: a.mediaCount,
+            status: a.status,
+            ...totals(flows.filter((f) => f.accountId === a.id)),
+          })),
+          ...totals(flows),
+          contatos: contacts,
         });
       },
     );
@@ -105,11 +126,11 @@ export const mcpHandler = createMcpHandler(
       {
         title: "Listar posts e Reels",
         description: "Posts e Reels da conta, do mais novo para o mais velho. Use o id no criar_fluxo. Passe `cursor` para a próxima página.",
-        inputSchema: z.object({ cursor: z.string().optional() }),
+        inputSchema: z.object({ conta: CONTA, cursor: z.string().optional() }),
       },
-      async ({ cursor }) => {
-        const account = await firstAccount();
-        if (!account) return fail("Nenhuma conta do Instagram conectada. Conecte em Contas no painel.");
+      async ({ conta, cursor }) => {
+        const account = await pickAccount(conta);
+        if (typeof account === "string") return fail(account);
         const page = await listAccountMediaPage(account.id, cursor);
         return json({
           conta: account.username,
@@ -130,22 +151,25 @@ export const mcpHandler = createMcpHandler(
       "listar_fluxos",
       {
         title: "Listar fluxos",
-        description: "Fluxos de comentário → direct (Posts e Reels), com status e directs enviados.",
-        inputSchema: z.object({ arquivados: z.boolean().optional() }),
+        description: "Fluxos de comentário → direct (Posts e Reels), com status e directs enviados. Sem `conta`, vêm os de todas.",
+        inputSchema: z.object({ conta: z.string().optional(), arquivados: z.boolean().optional() }),
       },
-      async ({ arquivados }) => {
-        const flows = await listAutomations({ archived: Boolean(arquivados) });
+      async ({ conta, arquivados }) => {
+        const which = await accountsToRead(conta);
+        if (typeof which === "string") return fail(which);
+        const flows = await listAutomations(which.ids, { archived: Boolean(arquivados) });
         return json(
           flows.map((f) => ({
             id: f.id,
+            conta: which.nameOf(f.accountId),
             nome: f.name,
             modelo: f.template,
             palavras: f.keywords,
             ativo: f.active,
             post: f.mediaPermalink,
-            comentarios_que_bateram: f.stats.matched,
-            directs_enviados: f.stats.sent,
-            falhas: f.stats.failed,
+            comentarios_que_bateram: f.matched,
+            directs_enviados: f.sent,
+            falhas: f.failed,
           })),
         );
       },
@@ -187,6 +211,7 @@ export const mcpHandler = createMcpHandler(
           "No modelo follow_gate (link só para seguidores), mensagem_portao e lembrete são obrigatórios. " +
           "No modelo story_reply (quem responde o story recebe o direct) não há post nem resposta pública.",
         inputSchema: z.object({
+          conta: CONTA,
           modelo: z.enum(["link", "nudge", "follow_gate", "gift_followers", "story_reply", "custom"]),
           post_id: z.string().optional().describe("ID do post (listar_posts). Não usar no modelo story_reply."),
           nome: z.string().min(1).max(80),
@@ -206,8 +231,8 @@ export const mcpHandler = createMcpHandler(
         }),
       },
       async (input) => {
-        const account = await firstAccount();
-        if (!account) return fail("Nenhuma conta do Instagram conectada.");
+        const account = await pickAccount(input.conta);
+        if (typeof account === "string") return fail(account);
         const form = new FormData();
         form.set("template", input.modelo);
         form.set("accountId", account.id);
@@ -240,7 +265,7 @@ export const mcpHandler = createMcpHandler(
         if ("error" in parsed) return fail(parsed.error);
         try {
           const id = await createAutomation(parsed.flow);
-          return json({ criado: true, id, ativo: true, observacao: "Vale para comentários feitos a partir de agora." });
+          return json({ criado: true, id, conta: account.username, ativo: true, observacao: "Vale para comentários feitos a partir de agora." });
         } catch (err) {
           return fail(`Não deu para criar: ${err instanceof Error ? err.message : "erro desconhecido"}`);
         }
@@ -279,14 +304,17 @@ export const mcpHandler = createMcpHandler(
       "listar_contatos",
       {
         title: "Listar contatos",
-        description: "Pessoas que comentaram as palavras-chave, com interações e directs recebidos (mais recentes primeiro).",
-        inputSchema: z.object({ limite: z.number().int().min(1).max(500).optional() }),
+        description: "Pessoas que comentaram as palavras-chave, com interações e directs recebidos (mais recentes primeiro). Sem `conta`, vêm os de todas.",
+        inputSchema: z.object({ conta: z.string().optional(), limite: z.number().int().min(1).max(500).optional() }),
       },
-      async ({ limite }) => {
-        const contacts = await listContacts(limite ?? 100);
+      async ({ conta, limite }) => {
+        const which = await accountsToRead(conta);
+        if (typeof which === "string") return fail(which);
+        const contacts = await listContacts(which.ids, limite ?? 100);
         return json(
           contacts.map((c) => ({
             username: c.username,
+            conta: c.accountUsername,
             interacoes: c.interactions,
             directs: c.dmSentCount,
             ultimo_comentario: c.lastCommentText,
@@ -304,11 +332,18 @@ export const mcpHandler = createMcpHandler(
         description:
           "Métricas do Instagram nos últimos 7 ou 30 dias (visualizações, alcance, interações por tipo, seguidores, " +
           "visitas ao perfil), comparadas com o período anterior, o desempenho de cada post e o funil das automações.",
-        inputSchema: z.object({ dias: z.union([z.literal(7), z.literal(30)]).optional() }),
+        inputSchema: z.object({ conta: CONTA, dias: z.union([z.literal(7), z.literal(30)]).optional() }),
       },
-      async ({ dias }) => {
-        const data = (await getStoredDashboard(dias ?? 7)) ?? (await loadDashboard(dias ?? 7));
-        if (!data) return fail("Nenhuma conta do Instagram conectada.");
+      async ({ conta, dias }) => {
+        const account = await pickAccount(conta);
+        if (typeof account === "string") return fail(account);
+        let data = await getStoredDashboard(account.id, dias ?? 7);
+        if (!data) {
+          // Conta recém-conectada: busca na Meta agora e já deixa guardado.
+          await refreshDashboards({ accountId: account.id });
+          data = await getStoredDashboard(account.id, dias ?? 7);
+        }
+        if (!data) return fail("Os dados desta conta ainda não estão prontos. Tente de novo em um minuto.");
         return json({
           ...data,
           posts: data.posts.map((p) => ({ ...p, caption: p.caption?.slice(0, 120) ?? null, thumbnail: undefined })),
@@ -352,23 +387,27 @@ export const mcpHandler = createMcpHandler(
           "sem precisar de link público. Depois chame agendar_post como a resposta indicar. " +
           "O envio vale 2 horas para subir o arquivo.",
         inputSchema: z.object({
+          conta: CONTA,
           tamanho_bytes: z.number().int().min(1).max(1024 * 1024 * 1024),
           legenda: z.string().max(2200).optional(),
           capa_url: z.string().url().optional().describe("Capa do Reel: endereço https público de um JPEG (ou o capa_url de preparar_capa)."),
         }),
       },
-      async ({ tamanho_bytes, legenda, capa_url }) => {
+      async ({ conta, tamanho_bytes, legenda, capa_url }) => {
         if (capa_url && !capa_url.startsWith("https://")) return fail("A capa precisa estar em um endereço https público.");
+        const account = await pickAccount(conta);
+        if (typeof account === "string") return fail(account);
         // Armazenamento grande ligado: o arquivo sobe de uma vez e a Meta baixa pelo link. Sem limite de 20 horas.
         if (r2Enabled()) {
           try {
             const target = await createUploadTarget("video/mp4", tamanho_bytes);
             return json({
+              conta: account.username,
               video_url: target.publicUrl,
               comando: `curl -sS --fail -X PUT -H "content-type: video/mp4" --upload-file /caminho/do/video.mp4 "${target.uploadUrl}" && echo ENVIO CONCLUIDO`,
               como_enviar:
                 "Rode o comando trocando o caminho do arquivo (o endereço vale 2 horas). Depois chame agendar_post com tipo " +
-                '"reel", midias = [{ url: video_url, tipo: "video" }], a legenda, a data e, se houver, capa_url e fluxo. ' +
+                '"reel", a mesma conta, midias = [{ url: video_url, tipo: "video" }], a legenda, a data e, se houver, capa_url e fluxo. ' +
                 "Não use `envio` neste caso. Para POSTAR AGORA, chame agendar_post SEM `quando`: o post sai em instantes. " +
                 "Com `quando`, agenda com qualquer antecedência. Nos dois casos o arquivo é apagado do armazenamento depois de publicado.",
             });
@@ -376,10 +415,9 @@ export const mcpHandler = createMcpHandler(
             return fail(`Não deu para preparar o envio: ${err instanceof Error ? err.message : "erro desconhecido"}`);
           }
         }
-        const account = await firstAccountWithToken();
-        if (!account) return fail("Nenhuma conta do Instagram conectada.");
         try {
-          const containerId = await createMediaContainer(decryptSecret(account.access_token_enc), account.ig_user_id, {
+          const access = await accountAccess(account.id);
+          const containerId = await createMediaContainer(access.token, access.igUserId, {
             media_type: "REELS",
             upload_type: "resumable",
             caption: legenda ?? "",
@@ -394,6 +432,7 @@ export const mcpHandler = createMcpHandler(
           const config = {
             forward: `${env.appUrl}/api/agenda/forward/${containerId}`,
             ticket: createUploadTicket(containerId),
+            account: account.id,
             size: tamanho_bytes,
             part: PART,
             uploads: previews.map((p) => p.uploadUrl),
@@ -408,7 +447,7 @@ export const mcpHandler = createMcpHandler(
             "    f.seek(i * C['part']); data = f.read(C['part'])",
             "    req = urllib.request.Request(url, data=data, method='PUT', headers={'content-type': 'video/mp4', 'x-upsert': 'false'})",
             "    print('parte', i + 1, 'de', len(C['uploads']), urllib.request.urlopen(req).status, flush=True)",
-            "body = json.dumps({'parts': C['parts'], 'size': C['size'], 'partSize': C['part']}).encode()",
+            "body = json.dumps({'accountId': C['account'], 'parts': C['parts'], 'size': C['size'], 'partSize': C['part']}).encode()",
             "import time",
             "erros = 0",
             "for tentativa in range(30):",
@@ -430,12 +469,13 @@ export const mcpHandler = createMcpHandler(
             "    sys.exit('ENVIO NAO CONCLUIDO')",
           ].join("\n");
           return json({
+            conta: account.username,
             container_id: containerId,
             capa: capa_url ? "definida (passe o mesmo capa_url em agendar_post para ela aparecer na Agenda)" : "nenhuma: o Instagram usa um quadro do vídeo",
             como_enviar:
               "Salve `script_python` num arquivo (ex.: enviar.py) e rode: python3 enviar.py /caminho/do/video.mp4 . " +
               "Ele sobe o arquivo em partes e entrega para a Meta; termina com ENVIO CONCLUIDO. " +
-              "Depois chame agendar_post com tipo \"reel\" e envio = { container_id } (sem midias).",
+              "Depois chame agendar_post com tipo \"reel\", a mesma conta e envio = { container_id } (sem midias).",
             script_python: script,
           });
         } catch (err) {
@@ -456,8 +496,9 @@ export const mcpHandler = createMcpHandler(
           "Foto = 1 imagem; reel = 1 vídeo; story = 1 imagem ou vídeo; carrossel = 2 a 10 itens. " +
           "`quando` é a data e hora no horário local do usuário (ex.: 2026-12-01T18:00, sem fuso: o sistema usa o fuso salvo na conta); sem `quando`, publica agora. " +
           "Opcional: `fluxo` liga uma automação de comentário → direct no post assim que ele for publicado. " +
-          "Confirme com o usuário a legenda, a mídia e o horário antes de chamar.",
+          "Confirme com o usuário a conta, a legenda, a mídia e o horário antes de chamar.",
         inputSchema: z.object({
+          conta: CONTA,
           tipo: z.enum(["foto", "carrossel", "reel", "story"]),
           midias: z.array(z.object({ url: z.string().url(), tipo: z.enum(["imagem", "video"]) })).max(10).optional(),
           capa_url: z
@@ -485,9 +526,9 @@ export const mcpHandler = createMcpHandler(
         }),
       },
       async (input) => {
-        const account = await firstAccount();
-        if (!account) return fail("Nenhuma conta do Instagram conectada.");
-        const tz = await getAccountTimeZone();
+        const account = await pickAccount(input.conta);
+        if (typeof account === "string") return fail(account);
+        const tz = accountZone(account);
         const trigger = input.fluxo
           ? {
               template: input.fluxo.modelo,
@@ -502,8 +543,7 @@ export const mcpHandler = createMcpHandler(
         if (input.envio) {
           if (input.tipo !== "reel") return fail("`envio` só vale para tipo reel.");
           try {
-            const withToken = await firstAccountWithToken();
-            const status = await getContainerStatus(decryptSecret(withToken!.access_token_enc), input.envio.container_id);
+            const status = await getContainerStatus((await accountAccess(account.id)).token, input.envio.container_id);
             if (status.code === "ERROR" || status.code === "EXPIRED") {
               return fail(`A Meta recusou o vídeo: ${status.detail ?? status.code}. Prepare o envio de novo.`);
             }
@@ -566,12 +606,13 @@ export const mcpHandler = createMcpHandler(
       {
         title: "Listar posts agendados",
         description: "Posts da Agenda: os próximos a sair e os últimos publicados, cancelados ou com falha.",
-        inputSchema: z.object({}),
+        inputSchema: z.object({ conta: CONTA }),
       },
-      async () => {
-        const account = await firstAccount();
-        if (!account) return fail("Nenhuma conta do Instagram conectada.");
-        const [posts, tz] = await Promise.all([listScheduledPosts(account.id), getAccountTimeZone()]);
+      async ({ conta }) => {
+        const account = await pickAccount(conta);
+        if (typeof account === "string") return fail(account);
+        const tz = accountZone(account);
+        const posts = await listScheduledPosts(account.id);
         return json(
           posts.map((p) => ({
             id: p.id,
@@ -606,18 +647,20 @@ export const mcpHandler = createMcpHandler(
         }),
       },
       async ({ id, legenda, quando, capa_url, tirar_capa }) => {
-        const account = await firstAccount();
-        if (!account) return fail("Nenhuma conta do Instagram conectada.");
-        const tz = await getAccountTimeZone();
+        const before = await getScheduledPost(id);
+        if (!before) return fail("Post não encontrado.");
+        const account = (await listAccounts()).find((a) => a.id === before.accountId) ?? null;
+        const tz = accountZone(account);
         try {
-          await updateScheduledPost(account.id, id, {
+          await updateScheduledPost(id, {
             caption: legenda,
             scheduledAt: quando ? parseLocalDateTime(quando, tz) : null,
             coverUrl: capa_url ?? (tirar_capa ? null : undefined),
           });
-          const post = await getScheduledPost(account.id, id);
+          const post = await getScheduledPost(id);
           return json({
             id,
+            conta: account?.username ?? null,
             editado: true,
             legenda: post?.caption?.slice(0, 160) ?? null,
             quando: post ? formatDateTime(new Date(post.scheduledAt), tz) : null,
@@ -642,13 +685,12 @@ export const mcpHandler = createMcpHandler(
         return ok ? json({ id, cancelado: true }) : fail("Esse post não existe ou já começou a ser publicado.");
       },
     );
-
-    void db; // mantém o cliente aquecido entre chamadas
   },
   {
     serverInfo: { name: "aut-space", version: "1.0.0" },
     instructions:
       "Aut Space automatiza o Instagram pela API oficial da Meta: comentário com palavra-chave vira direct. " +
-      "Para criar um fluxo: listar_modelos → listar_posts → criar_fluxo. Para publicar: agendar_post (sempre confirme antes). Responda ao usuário em português.",
+      "Para criar um fluxo: listar_modelos → listar_posts → criar_fluxo. Para publicar: agendar_post (sempre confirme antes). " +
+      "Pode haver até 3 contas do Instagram conectadas: com mais de uma, diga qual em `conta`. Responda ao usuário em português.",
   },
 );
