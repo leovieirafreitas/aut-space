@@ -69,24 +69,33 @@ export async function GET(request: NextRequest) {
     let saved: typeof profiles;
     let added: number;
     let free: number;
+    const done: typeof profiles = [];
+    /** Contas que tinham sido removidas do painel e voltaram agora. */
+    const back: string[] = [];
+    const cameBack = () => (back.length > 0 ? { voltou: back.join(",") } : undefined);
+    // Pede à Meta para avisar na hora os comentários e directs das contas salvas, mesmo que uma delas dê erro.
+    after(async () => {
+      for (const profile of done) await ensureNotices(profile.username, profile.igUserId, accessToken);
+    });
     try {
       const known = await connectedIgUserIds(session.owner);
       added = profiles.filter((profile) => !known.has(profile.igUserId)).length;
       free = Math.max(0, MAX_ACCOUNTS - known.size);
       saved = added <= free ? profiles : profiles.filter((profile) => known.has(profile.igUserId));
       for (const profile of saved) {
-        await saveConnectedAccount({ profile, accessToken, token, clientBusinessId, owner: session.owner });
+        if (await saveConnectedAccount({ profile, accessToken, token, clientBusinessId, owner: session.owner })) {
+          back.push(profile.username);
+        }
+        done.push(profile);
       }
     } catch (err) {
-      return fail(err instanceof AccountOwnedElsewhereError ? "outro_login" : "banco", err);
+      if (err instanceof AccountOwnedElsewhereError) return fail(err.removed ? "removida_outro" : "outro_login", err, cameBack());
+      return fail("banco", err, cameBack());
     }
-    // Pede à Meta para avisar na hora os comentários e directs destas contas.
-    after(async () => {
-      for (const profile of saved) await ensureNotices(profile.username, profile.igUserId, accessToken);
-    });
     if (added > free) return fail("limite", undefined, { novas: String(added), vagas: String(free) });
 
-    const response = goTo(`/contas?conectada=${saved.length}`);
+    const query = new URLSearchParams({ conectada: String(saved.length), ...cameBack() });
+    const response = goTo(`/contas?${query}`);
     response.cookies.delete({ name: OAUTH_STATE_COOKIE, path: "/api/auth/instagram" });
     return response;
   } catch (err) {

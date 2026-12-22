@@ -15,6 +15,8 @@ O storyboard do produto está em [`storyboard.html`](storyboard.html).
 
 Cada login conecta até 3 contas do Instagram (`MAX_ACCOUNTS`, em `src/lib/accounts.ts`). A conta aberta no menu decide o que as telas mostram; as automações rodam em todas.
 
+Remover uma conta (Contas → Remover) para as automações, cancela os posts agendados e apaga o token na hora. Fluxos, contatos e histórico ficam guardados por 28 dias (`KEEP_REMOVED_DAYS`) e voltam se a conta for conectada de novo; depois a rotina do servidor apaga tudo.
+
 ## Stack
 
 Next.js 16 (App Router, TypeScript, Tailwind 4) · Supabase (Postgres e `pg_cron`) · servidor próprio com Docker (Easypanel) · Graph API (`graph.facebook.com`) via `fetch`, sem SDK de terceiros.

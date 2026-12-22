@@ -5,6 +5,7 @@ import { db } from "./db";
 import { parseKeywords } from "./matching";
 import { remember } from "./memory";
 import type { PostTrigger } from "./publisher";
+import { wasRemoved } from "./removed";
 import { deleteR2Objects, listR2Objects, presignR2, r2Enabled, r2KeyFromUrl, r2PublicUrl, R2_MAX_BYTES } from "./r2";
 
 /* Agenda (Fase 2): criar, listar e cancelar posts agendados. O publicador (publisher.ts) faz o resto. */
@@ -186,6 +187,8 @@ export async function createScheduledPost(post: NewPost): Promise<{ id: string; 
         : { path: null, url: m.url, type: m.type, mime: m.type === "video" ? "video/mp4" : "image/jpeg", ...extra };
     }),
   );
+  // Copiar a mídia pode levar quase um minuto: a conta pode ter saído do painel nesse tempo.
+  if (wasRemoved(post.accountId)) throw new Error("Essa conta foi removida do painel. O post não foi agendado.");
   const { data, error } = await db()
     .from("scheduled_posts")
     .insert({
@@ -266,6 +269,19 @@ export async function listScheduledPosts(accountId: string, limit = 30): Promise
   });
 }
 
+/** Quantos posts de uma conta ainda vão sair. */
+export async function countPendingPosts(accountId: string): Promise<number> {
+  return remember(`posts por sair ${accountId}`, ["scheduled_posts"], async () => {
+    const { count, error } = await db()
+      .from("scheduled_posts")
+      .select("id", { count: "exact", head: true })
+      .eq("account_id", accountId)
+      .in("status", ["scheduled", "publishing"]);
+    if (error) throw new Error(`Supabase: ${error.message}`);
+    return count ?? 0;
+  });
+}
+
 /** Caminho do arquivo dentro do nosso armazenamento, ou null se o endereço é de fora. */
 function storedPath(url: string | null | undefined): string | null {
   if (!url || !url.includes(OUR_BUCKET)) return null;
@@ -282,7 +298,30 @@ export async function removePreviewFiles(media: unknown) {
   for (const m of (Array.isArray(media) ? media : []) as { url?: string; preview?: string[] }[]) {
     urls.push(m.url, ...(m.preview ?? []));
   }
-  await deleteStoredUrls(urls);
+  await deleteUnusedUrls(urls);
+}
+
+/**
+ * Apaga arquivos guardados, menos os que algum post ainda por sair usa: o mesmo vídeo ou a mesma capa pode estar
+ * agendado em mais de uma conta (pelo Claude). O post de onde eles vieram já precisa ter sido mudado no banco.
+ */
+async function deleteUnusedUrls(candidates: (string | null | undefined)[]) {
+  const urls = candidates.filter(Boolean);
+  if (urls.length === 0) return;
+  const { data: pending, error } = await db()
+    .from("scheduled_posts")
+    .select("media")
+    .in("status", ["scheduled", "publishing"])
+    .returns<{ media: unknown }[]>();
+  // Sem essa lista não dá para saber: a faxina diária apaga depois.
+  if (error || !pending) return;
+  const inUse = new Set<string | null | undefined>();
+  for (const post of pending) {
+    for (const m of (Array.isArray(post.media) ? post.media : []) as { url?: string; preview?: string[]; poster?: string; cover?: string }[]) {
+      for (const url of [m.url, m.poster, m.cover, ...(m.preview ?? [])]) inUse.add(url);
+    }
+  }
+  await deleteStoredUrls(urls.filter((url) => !inUse.has(url)));
 }
 
 /**
@@ -355,6 +394,19 @@ export async function cancelScheduledPost(id: string): Promise<boolean> {
   if (error) throw new Error(`Supabase: ${error.message}`);
   for (const row of data ?? []) await removePreviewFiles(row.media).catch(() => {});
   return (data ?? []).length > 0;
+}
+
+/** Cancela tudo que uma conta ainda ia publicar, inclusive o que já começou. Quem chama confere de quem é a conta. */
+export async function cancelPostsOf(accountId: string): Promise<number> {
+  const { data, error } = await db()
+    .from("scheduled_posts")
+    .update({ status: "canceled" })
+    .eq("account_id", accountId)
+    .in("status", ["scheduled", "publishing"])
+    .select("id, media");
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  await removePreviewFiles((data ?? []).flatMap((row) => row.media ?? [])).catch(() => {});
+  return (data ?? []).length;
 }
 
 function buildTrigger(t: NewPost["trigger"]): PostTrigger | null {
@@ -475,7 +527,7 @@ export async function deleteResolvedPosts(which: { id: string } | { canceledOf: 
     await removePreviewFiles(row.media).catch(() => {});
     for (const m of (Array.isArray(row.media) ? row.media : []) as { poster?: string | null }[]) posters.push(m.poster);
   }
-  await deleteStoredUrls(posters).catch(() => {});
+  await deleteUnusedUrls(posters).catch(() => {});
   return (data ?? []).length;
 }
 
@@ -557,7 +609,7 @@ export async function updateScheduledPost(
     .select("id");
   if (error) throw new Error(`Supabase: ${error.message}`);
   if (!done?.length) throw new Error("Esse post acabou de começar a ser publicado e não dá mais para editar.");
-  if (oldCover && oldCover !== changes.coverUrl) await deleteStoredUrls([oldCover]).catch(() => {});
+  if (oldCover && oldCover !== changes.coverUrl) await deleteUnusedUrls([oldCover]).catch(() => {});
 }
 
 /** Limite de armazenamento por cliente. */

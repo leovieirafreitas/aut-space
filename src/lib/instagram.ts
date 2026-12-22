@@ -170,6 +170,17 @@ export async function graphPost(
   return readJson(res, `POST /${path}`);
 }
 
+/** Chamada DELETE autenticada na Graph API. */
+async function graphDelete(path: string, token: string): Promise<Json> {
+  const res = await fetch(graphUrl(path), {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+  });
+  return readJson(res, `DELETE /${path}`);
+}
+
 /** 1. URL para onde mandamos a pessoa entrar (Instagram ou Facebook) e escolher as contas. */
 export function buildAuthorizeUrl({ state }: { state: string }): string {
   const url = new URL(`https://www.facebook.com/${env.graphVersion}/dialog/oauth`);
@@ -591,6 +602,11 @@ export async function turnOnNotices(token: string, igUserId: string): Promise<bo
   const result = await graphPost(`${igUserId}/subscribed_apps`, token, { subscribed_fields: NOTICE_FIELDS.join(",") });
   if (result.success !== true) throw new InstagramApiError("Avisos na hora: a Meta não confirmou.", 200);
   return true;
+}
+
+/** Para de receber os avisos de uma conta que saiu do painel. */
+export async function turnOffNotices(token: string, igUserId: string): Promise<void> {
+  await graphDelete(`${igUserId}/subscribed_apps`, token);
 }
 
 /* ---------- Publicação (Fase 2) ---------- */

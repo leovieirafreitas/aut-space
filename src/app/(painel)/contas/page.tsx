@@ -6,10 +6,13 @@ import { Notice } from "@/components/notice";
 import { PageHeader } from "@/components/page-header";
 import { getSession } from "@/lib/session";
 import { applyAccountTimeZone } from "@/lib/timezone";
-import { currentAccount, listAccounts, MAX_ACCOUNTS, type Account } from "@/lib/accounts";
+import { currentAccount, KEEP_REMOVED_DAYS, listAccounts, MAX_ACCOUNTS, type Account } from "@/lib/accounts";
+import { countPendingPosts } from "@/lib/agenda";
+import { listAutomations } from "@/lib/automations";
 import { INSTAGRAM_PERMISSIONS, type InstagramPermission } from "@/lib/instagram";
 import { daysUntil, formatCount, formatDate } from "@/lib/format";
 import { chooseAccountAction } from "../account-action";
+import { RemoveAccount } from "./remove-account";
 
 export const metadata: Metadata = { title: "Contas" };
 
@@ -23,6 +26,10 @@ const CONNECT_ERRORS: Record<string, string> = {
   sem_conta: "Nenhuma conta do Instagram foi compartilhada no login. Conecte de novo e marque as contas.",
   banco: "O Instagram deixou entrar, mas a conta não foi salva no Supabase. A migration já rodou?",
   outro_login: "Essa conta do Instagram já está conectada em outro login do Aut Space.",
+  removida_outro: `Essa conta foi removida há pouco de outro login do Aut Space. Ela pode voltar por lá, ou fica livre ${KEEP_REMOVED_DAYS} dias depois da remoção.`,
+  remover: "Não deu para remover a conta. Se ela ainda aparece aqui, tente de novo.",
+  remover_posts:
+    "Os posts agendados foram cancelados, mas não deu para confirmar que a conta saiu. Se ela ainda aparece aqui, os fluxos continuam ligados: tente remover de novo.",
   config: "Falta configurar o app. Preencha o .env.local seguindo o README.",
 };
 
@@ -78,10 +85,13 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
   if (!session) redirect("/entrar");
   await applyAccountTimeZone();
 
-  const { conectada, erro, novas, vagas } = await searchParams;
+  const { conectada, voltou, removida, erro, novas, vagas } = await searchParams;
   const connectError =
     erro === "limite" ? limitMessage(Number(novas) || 0, Number(vagas) || 0) : typeof erro === "string" ? CONNECT_ERRORS[erro] : undefined;
   const connectedNow = Number(conectada) || 0;
+  const removedNow = typeof removida === "string" && /^[\w.]{1,30}$/.test(removida) ? removida : null;
+
+  const backNow = typeof voltou === "string" ? voltou.split(",") : [];
 
   const result = await loadAccounts();
   if (!result.ok) {
@@ -93,6 +103,7 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
   }
   const { accounts, now } = result;
   const openId = (await currentAccount())?.id;
+  const cameBack = accounts.filter((a) => backNow.includes(a.username)).map((a) => `@${a.username}`);
 
   return (
     <>
@@ -105,6 +116,19 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
         <Notice tone="ok" icon="check" className="mb-4">
           {connectedNow === 1 ? "Conta conectada." : `${connectedNow} contas conectadas.`} O token já está salvo,
           criptografado.
+        </Notice>
+      )}
+
+      {cameBack.length > 0 && (
+        <Notice tone="warn" icon="alert" className="mb-4">
+          {cameBack.join(" e ")} {cameBack.length === 1 ? "tinha sido removida e voltou" : "tinham sido removidas e voltaram"}, com
+          os fluxos que estavam ativos já rodando. Se não era para voltar, remova de novo e desmarque na tela da Meta.
+        </Notice>
+      )}
+      {removedNow && !accounts.some((a) => a.username === removedNow) && (
+        <Notice tone="ok" icon="check" className="mb-4">
+          @{removedNow} foi removida. Os dados ficam guardados por {KEEP_REMOVED_DAYS} dias, caso você conecte de novo. Ao
+          conectar outra conta, deixe @{removedNow} desmarcada na tela da Meta.
         </Notice>
       )}
 
@@ -127,7 +151,7 @@ async function Accounts({ searchParams }: { searchParams: PageProps<"/contas">["
           </ul>
           <p className="mt-5 max-w-[80ch] text-[13px] text-fg-3">
             {accounts.length < MAX_ACCOUNTS
-              ? `Dá para ter até ${MAX_ACCOUNTS} contas. Ao conectar mais uma, na tela da Meta deixe marcadas também as que já estão aqui. A conta nova precisa ser profissional (Comercial ou Criador de conteúdo). `
+              ? `Dá para ter até ${MAX_ACCOUNTS} contas. Ao conectar mais uma, na tela da Meta deixe marcadas também as que já estão aqui e desmarcadas as que você removeu. A conta nova precisa ser profissional (Comercial ou Criador de conteúdo). `
               : `Você chegou ao limite de ${MAX_ACCOUNTS} contas. `}
             As automações rodam em todas ao mesmo tempo; a conta aberta só muda o que as telas mostram.
           </p>
@@ -252,7 +276,10 @@ function AccountCard({ account, now, isOpen }: { account: Account; now: number; 
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line px-5 py-3.5">
         <span className="text-[12px] text-fg-3">conectada em {formatDate(account.connectedAt)}</span>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Suspense fallback={<span className="h-[30px] w-[70px]" />}>
+            <RemoveOption account={account} />
+          </Suspense>
           {needsReconnect && (
             <a href="/api/auth/instagram" className="btn btn-sm">
               <Icon name="refresh" />
@@ -271,6 +298,22 @@ function AccountCard({ account, now, isOpen }: { account: Account; now: number; 
         </div>
       </div>
     </article>
+  );
+}
+
+/** O botão de remover já diz quantos fluxos param e quantos posts são cancelados. */
+async function RemoveOption({ account }: { account: Account }) {
+  const [flows, pendingPosts] = await Promise.all([
+    listAutomations([account.id]).catch(() => null),
+    countPendingPosts(account.id).catch(() => null),
+  ]);
+  return (
+    <RemoveAccount
+      account={{ id: account.id, username: account.username }}
+      activeFlows={flows && flows.filter((flow) => flow.active).length}
+      pendingPosts={pendingPosts}
+      keepDays={KEEP_REMOVED_DAYS}
+    />
   );
 }
 

@@ -19,6 +19,9 @@ const PROCESSING_TIMEOUT = 30 * 60 * 1000;
 /** Com quanta antecedência a mídia é enviada para a Meta (o container dela vale 24 h). */
 const PREPARE_AHEAD = 20 * 60 * 60 * 1000;
 
+/** Post que ainda vai sair. Fora destes, ele foi cancelado (ou resolvido) e nada aqui pode trazê-lo de volta. */
+const PENDING = ["scheduled", "publishing"];
+
 type MediaItem = { path: string; url: string; type: "image" | "video"; mime: string; cover?: string | null };
 
 export type PostTrigger = {
@@ -62,7 +65,7 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
     .select(
       "id, account_id, kind, caption, media, share_to_feed, scheduled_at, status, children_ids, container_id, attempts, trigger, updated_at, accounts(ig_user_id, access_token_enc, status)",
     )
-    .in("status", ["scheduled", "publishing"])
+    .in("status", PENDING)
     .lte("scheduled_at", new Date(now.getTime() + PREPARE_AHEAD).toISOString())
     .or(`scheduled_at.lte.${now.toISOString()},and(status.eq.scheduled,container_id.is.null,children_ids.is.null)`)
     .order("scheduled_at", { ascending: true })
@@ -115,7 +118,8 @@ export async function runPublisher(options: { postId?: string } = {}): Promise<P
           last_error: message,
           locked_until: null,
         })
-        .eq("id", post.id);
+        .eq("id", post.id)
+        .in("status", PENDING);
       if (giveUp) {
         report.failed++;
         await removePreviewFiles(post.media).catch(() => {});
@@ -132,6 +136,7 @@ async function claim(postId: string): Promise<boolean> {
     .from("scheduled_posts")
     .update({ locked_until: new Date(now.getTime() + LOCK_MS).toISOString() })
     .eq("id", postId)
+    .in("status", PENDING)
     .or(`locked_until.is.null,locked_until.lt.${now.toISOString()}`)
     .select("id");
   if (error) throw new Error(`Supabase: ${error.message}`);
@@ -139,7 +144,7 @@ async function claim(postId: string): Promise<boolean> {
 }
 
 const save = (id: string, fields: Record<string, unknown>) =>
-  db().from("scheduled_posts").update({ ...fields, locked_until: null }).eq("id", id);
+  db().from("scheduled_posts").update({ ...fields, locked_until: null }).eq("id", id).in("status", PENDING);
 
 /** 1ª etapa: cria os containers na Meta. */
 async function startPost(token: string, igUserId: string, post: PostRow, early = false): Promise<"container"> {
@@ -235,6 +240,10 @@ async function continuePost(token: string, igUserId: string, post: PostRow): Pro
     return "waiting";
   }
 
+  // Última conferência: a conta pode ter sido removida, e o post cancelado, enquanto a Meta processava.
+  const { data: still } = await db().from("scheduled_posts").select("id").eq("id", post.id).eq("status", "publishing");
+  if (!still?.length) return "waiting";
+
   const mediaId = await publishContainer(token, igUserId, post.container_id);
   // Link do post: a Meta às vezes demora uns segundos para devolver, então tenta até 3 vezes.
   let permalink: string | null = null;
@@ -248,14 +257,19 @@ async function continuePost(token: string, igUserId: string, post: PostRow): Pro
   }
   const publishedAt = new Date().toISOString();
   const automationId = post.trigger ? await attachTrigger(post, mediaId, permalink, publishedAt) : null;
-  await save(post.id, {
-    status: "published",
-    published_media_id: mediaId,
-    permalink,
-    published_at: publishedAt,
-    last_error: null,
-    ...(automationId ? { automation_id: automationId } : {}),
-  });
+  // Já está no Instagram: grava mesmo que tenha sido cancelado neste segundo.
+  await db()
+    .from("scheduled_posts")
+    .update({
+      status: "published",
+      published_media_id: mediaId,
+      permalink,
+      published_at: publishedAt,
+      last_error: null,
+      locked_until: null,
+      ...(automationId ? { automation_id: automationId } : {}),
+    })
+    .eq("id", post.id);
   // O que estava guardado no nosso armazenamento não é mais necessário: a mídia está no Instagram.
   await removePreviewFiles(post.media).catch(() => {});
   return "published";

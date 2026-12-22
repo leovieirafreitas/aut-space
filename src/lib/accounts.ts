@@ -6,6 +6,7 @@ import { decryptSecret, encryptSecret } from "./crypto";
 import { getInstagramProfile, inspectToken, type InstagramProfile, type TokenInfo } from "./instagram";
 import { remember } from "./memory";
 import { currentOwner } from "./owner";
+import { markBack, markRemoved } from "./removed";
 import type { Owner } from "./session";
 
 /*
@@ -15,6 +16,14 @@ import type { Owner } from "./session";
 
 /** Quantas contas do Instagram cada login pode conectar. */
 export const MAX_ACCOUNTS = 3;
+
+/**
+ * Conta removida pelo botão: sai do painel e para de rodar, mas os dados ficam guardados por um tempo, para o caso de
+ * ela voltar. Ela muda de dono ("admin" vira "removida:admin"), perde o token e fica como vencida, que é o que o motor
+ * já pula. A política de privacidade promete apagar em até 30 dias.
+ */
+const REMOVED = "removida:";
+export const KEEP_REMOVED_DAYS = 28;
 
 /** Cookie com a conta aberta no painel. */
 export const ACCOUNT_COOKIE = "aut_conta";
@@ -109,27 +118,59 @@ function tokenColumns(token: TokenInfo, checkedAt: Date) {
 /** A conta já está conectada por outro dono: ninguém tira a conta de outro login. */
 export class AccountOwnedElsewhereError extends Error {
   name = "AccountOwnedElsewhereError";
+  constructor(
+    message: string,
+    /** O outro login já removeu a conta, mas os dados dela ainda estão no prazo de voltar. */
+    readonly removed: boolean,
+  ) {
+    super(message);
+  }
 }
 
-/** Salva (ou atualiza) uma conta conectada pelo login, com o token criptografado. */
+/**
+ * Salva (ou atualiza) uma conta conectada pelo login, com o token criptografado. Devolve se ela tinha sido removida e
+ * voltou, com os fluxos que estavam ativos.
+ */
 export async function saveConnectedAccount(input: {
   profile: InstagramProfile;
   accessToken: string;
   token: TokenInfo;
   clientBusinessId: string | null;
   owner: Owner;
-}) {
+}): Promise<boolean> {
   const { data: existing, error: readError } = await db()
     .from("accounts")
-    .select("owner")
+    .select("id, owner")
     .eq("ig_user_id", input.profile.igUserId)
-    .maybeSingle<{ owner: Owner }>();
+    .maybeSingle<{ id: string; owner: string }>();
   if (readError) throw new Error(`Supabase: ${readError.message}`);
-  if (existing && existing.owner !== input.owner) {
-    throw new AccountOwnedElsewhereError(`@${input.profile.username} já está conectada em outro login.`);
+  const comingBack = existing?.owner === REMOVED + input.owner;
+  if (existing && existing.owner !== input.owner && !comingBack) {
+    const removed = existing.owner.startsWith(REMOVED);
+    throw new AccountOwnedElsewhereError(
+      `@${input.profile.username} ${removed ? "foi removida há pouco de" : "já está conectada em"} outro login.`,
+      removed,
+    );
   }
 
   const now = new Date();
+  if (comingBack) {
+    // Como ao religar um fluxo: só valem comentários de agora em diante. Antes de a conta voltar a rodar, para ninguém
+    // receber de uma vez os directs de tudo que comentaram enquanto ela esteve fora.
+    const { error: flowsError } = await db()
+      .from("automations")
+      .update({ starts_at: now.toISOString(), last_polled_at: null })
+      .eq("account_id", existing!.id)
+      .eq("active", true);
+    if (flowsError) throw new Error(`Supabase: ${flowsError.message}`);
+    // Os posts foram cancelados na remoção. Se um escapou por estar saindo naquele segundo, não sai agora, fora de hora.
+    const { error: postsError } = await db()
+      .from("scheduled_posts")
+      .update({ status: "canceled" })
+      .eq("account_id", existing!.id)
+      .in("status", ["scheduled", "publishing"]);
+    if (postsError) throw new Error(`Supabase: ${postsError.message}`);
+  }
   // Conta nova: já entra com o fuso das outras contas deste login.
   const sibling = existing
     ? null
@@ -141,6 +182,7 @@ export async function saveConnectedAccount(input: {
         ig_user_id: input.profile.igUserId,
         owner: input.owner,
         ...(sibling ? { timezone: sibling.timezone } : {}),
+        ...(comingBack ? { connected_at: now.toISOString() } : {}),
         ...profileColumns(input.profile),
         ...tokenColumns(input.token, now),
         client_business_id: input.clientBusinessId,
@@ -151,7 +193,10 @@ export async function saveConnectedAccount(input: {
       },
       { onConflict: "ig_user_id" },
     );
+  // Mesmo com erro: a gravação pode ter chegado sem a resposta voltar. Se não chegou, o banco ainda a tem como vencida.
+  if (existing) markBack(existing.id);
   if (error) throw new Error(`Supabase: ${error.message}`);
+  return comingBack;
 }
 
 /** IDs do Instagram já conectados neste login. Vai direto ao banco: é o que decide se cabe mais uma conta. */
@@ -159,6 +204,67 @@ export async function connectedIgUserIds(owner: Owner): Promise<Set<string>> {
   const { data, error } = await db().from("accounts").select("ig_user_id").eq("owner", owner).returns<{ ig_user_id: string }[]>();
   if (error) throw new Error(`Supabase: ${error.message}`);
   return new Set((data ?? []).map((row) => row.ig_user_id));
+}
+
+/**
+ * Tira uma conta do painel e libera a vaga. O token é apagado na hora; o resto espera KEEP_REMOVED_DAYS.
+ * Devolve o que falta para desligar os avisos na Meta, ou null se a conta não é de quem pediu. Se ela já tinha sido
+ * removida por este login (outra aba), também conta como feito.
+ */
+export async function disconnectAccount(
+  accountId: string,
+): Promise<{ igUserId: string; username: string; token: string | null } | null> {
+  const owner = await currentOwner();
+  const { data, error } = await db()
+    .from("accounts")
+    .select("owner, ig_user_id, username, access_token_enc, status")
+    .eq("id", accountId)
+    .in("owner", [owner, REMOVED + owner])
+    .maybeSingle<{ owner: string; ig_user_id: string; username: string; access_token_enc: string; status: AccountStatus }>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  if (!data) return null;
+  if (data.owner !== owner) return { igUserId: data.ig_user_id, username: data.username, token: null };
+
+  const { error: updateError } = await db()
+    .from("accounts")
+    .update({
+      owner: REMOVED + owner,
+      status: "expired",
+      access_token_enc: "",
+      // O acesso acabou agora: é daqui que contam os dias até apagar.
+      token_expires_at: new Date().toISOString(),
+      last_error: null,
+    })
+    .eq("id", accountId)
+    .eq("owner", owner);
+  if (updateError) {
+    // A gravação pode ter chegado sem a resposta voltar: confere antes de dizer que não deu.
+    const { data: now } = await db().from("accounts").select("owner").eq("id", accountId).maybeSingle<{ owner: string }>();
+    if (now?.owner !== REMOVED + owner) throw new Error(`Supabase: ${updateError.message}`);
+  }
+  markRemoved(accountId);
+
+  let token: string | null = null;
+  try {
+    if (data.status !== "expired") token = decryptSecret(data.access_token_enc);
+  } catch {
+    // Token ilegível: não dá para desligar os avisos, e os que chegarem são ignorados.
+  }
+  return { igUserId: data.ig_user_id, username: data.username, token };
+}
+
+/** Apaga de vez as contas removidas há mais de KEEP_REMOVED_DAYS, com tudo que pende delas. Devolve os @. */
+export async function deleteRemovedAccounts(): Promise<string[]> {
+  const { data, error } = await db()
+    .from("accounts")
+    .delete()
+    .like("owner", `${REMOVED}%`)
+    .eq("status", "expired")
+    .lt("token_expires_at", new Date(Date.now() - KEEP_REMOVED_DAYS * 24 * 60 * 60_000).toISOString())
+    .select("username")
+    .returns<{ username: string }[]>();
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  return (data ?? []).map((row) => row.username);
 }
 
 /** Contas do dono de quem está usando o painel, na ordem em que entraram. */
@@ -274,7 +380,9 @@ export async function syncAccounts(): Promise<SyncReport> {
           status: "active",
           last_error: null,
         })
-        .eq("id", row.id);
+        .eq("id", row.id)
+        // Removida enquanto a conferência rodava: continua removida.
+        .neq("status", "expired");
       if (updateError) throw new Error(`Supabase: ${updateError.message}`);
       report.ok.push(username);
     } catch (err) {
@@ -282,7 +390,8 @@ export async function syncAccounts(): Promise<SyncReport> {
       await db()
         .from("accounts")
         .update({ status: "error", last_error: message, token_checked_at: now.toISOString() })
-        .eq("id", row.id);
+        .eq("id", row.id)
+        .neq("status", "expired");
       report.failed.push({ username, error: message });
     }
   }

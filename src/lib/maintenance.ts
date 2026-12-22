@@ -1,5 +1,5 @@
 import "server-only";
-import { syncAccounts } from "./accounts";
+import { deleteRemovedAccounts, syncAccounts } from "./accounts";
 import { cleanupStorage } from "./agenda";
 import { decryptSecret } from "./crypto";
 import { db } from "./db";
@@ -9,8 +9,9 @@ import { turnOnNotices } from "./instagram";
 
 /*
   Cuidados de rotina. Vão de carona na chamada que o banco faz de minuto em minuto (run-automations):
-  - a cada hora, encerra os portões com mais de 7 dias, confere se os avisos na hora continuam ligados na Meta e
-    religa. Ela desliga os do direct quando o servidor fica cerca de 1 hora sem responder;
+  - a cada hora, encerra os portões com mais de 7 dias, apaga as contas removidas cujo prazo acabou, confere se os
+    avisos na hora continuam ligados na Meta e religa. Ela desliga os do direct quando o servidor fica cerca de 1 hora
+    sem responder;
   - uma vez por dia, a partir das 6h de Brasília, confere o acesso de cada conta, atualiza a tela Dados
     e limpa o armazenamento.
 */
@@ -27,6 +28,7 @@ export async function runMaintenance(): Promise<void> {
   lastRunAt = Date.now();
   try {
     await expireOldWaits();
+    await eraseRemovedAccounts().catch((err) => failed("contas removidas", err));
     // A Meta pediu para esperar: o resto fica para a próxima hora.
     if (metaPace() === "parado") return;
     await checkNotices();
@@ -37,6 +39,14 @@ export async function runMaintenance(): Promise<void> {
 }
 
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+async function eraseRemovedAccounts() {
+  const usernames = await deleteRemovedAccounts();
+  if (usernames.length === 0) return;
+  console.log(`[rotina] dados apagados de ${usernames.length} conta(s) removida(s)`);
+  // As capas dos posts delas ficaram sem dono.
+  await cleanupStorage();
+}
 
 async function checkNotices() {
   const { data, error } = await db()

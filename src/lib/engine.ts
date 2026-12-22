@@ -19,6 +19,7 @@ import {
 import { inLane, laneBusy, personLane } from "./lanes";
 import { findKeyword, normalize, renderTemplate } from "./matching";
 import { isNotified, noticeMissed, type NoticeKind } from "./notified";
+import { wasRemoved } from "./removed";
 
 /*
   Motor dos gatilhos (Fase 1). Dois caminhos usam as mesmas regras, que ficam todas aqui:
@@ -765,7 +766,7 @@ async function attendQueue(report: EngineReport, tokens: Map<string, string>, fl
     await inParallel(turn, async (row) => {
       const flow = byId.get(row.automation_id)!;
       const accountId = row.account_id;
-      if (stopped.has(accountId) || isPaused()) return;
+      if (stopped.has(accountId) || wasRemoved(accountId) || isPaused()) return;
       try {
         const outcome = await attendWaiting(row, flow, await accountToken(tokens, accountId), report);
         tally(report, outcome);
@@ -939,6 +940,8 @@ type CommentInput = MatchedComment & { token: string; igUserId: string; report?:
  */
 export async function processComment(input: CommentInput & { instant?: boolean; waiting?: WaitingRow }): Promise<Outcome> {
   const { token, flow, comment, keyword } = input;
+  // Removida do painel enquanto este esperava a vez.
+  if (wasRemoved(flow.account_id)) return "already";
   const lookups = input.instant && comment.fromId ? startLookups(token, flow, comment.fromId) : null;
 
   const runId = await claimComment({ flow, comment, keyword }, input.waiting);
@@ -1376,7 +1379,7 @@ async function runFollowGates(
 
   for (const account of accounts) {
     const accountId = account.id;
-    if (withGates && !withGates.includes(accountId)) continue;
+    if ((withGates && !withGates.includes(accountId)) || wasRemoved(accountId)) continue;
 
     // Se a leitura do direct desta conta falhar, quem tocou há pouco ainda é conferido, e as outras contas seguem.
     let conversations: ConversationSummary[] = [];
@@ -1487,6 +1490,7 @@ export async function attendGate(input: {
   report: EngineReport;
 }): Promise<"delivered" | "waiting" | "busy" | "none"> {
   const { gate, igUserId, token, tap, report } = input;
+  if (wasRemoved(gate.account_id)) return "none";
 
   // Trava a pessoa enquanto cuida dela: duas rodadas ao mesmo tempo nunca mandam a mesma mensagem.
   const fresh = await claimGate(gate.id);
@@ -1796,6 +1800,7 @@ async function runFollowups(
   }
 
   for (const [accountId, items] of byAccount) {
+    if (wasRemoved(accountId)) continue;
     const account = items[0].accounts!;
     const token = await accountToken(tokens, accountId);
     // Se a leitura do direct desta conta falhar, as outras contas seguem normalmente.
@@ -1837,7 +1842,7 @@ export async function attendFollowup(input: {
   const now = Date.now();
   // Só depois que ela tocou/respondeu (a Meta abre a conversa) e dentro de 24h.
   if (repliedAt < new Date(row.created_at).getTime() - 60_000 || now - repliedAt > MESSAGING_WINDOW) return false;
-  if (isPaused() || !row.automations?.active || !row.automations.followup_text) return false;
+  if (isPaused() || wasRemoved(row.account_id) || !row.automations?.active || !row.automations.followup_text) return false;
 
   const { data: claimed } = await db()
     .from("followups")
@@ -1911,6 +1916,7 @@ async function runStoryReplies(
   }
 
   for (const [accountId, flows] of byAccount) {
+    if (wasRemoved(accountId)) continue;
     const account = flows[0].accounts!;
     const token = await accountToken(tokens, accountId);
     await loadConfigs(flows);
